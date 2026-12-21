@@ -187,7 +187,10 @@ bool O3_CPU::do_init_instruction(ooo_model_instr& arch_instr)
     arch_instr.destination_registers.clear();
   }
 
-  ::do_stack_pointer_folding(arch_instr);
+  // A64 calls use LR. A traced SP destination is an explicit architectural
+  // write (including pre/post-index writeback) and participates in renaming.
+  if (!arch_instr.is_aarch64)
+    ::do_stack_pointer_folding(arch_instr);
   return do_predict_branch(arch_instr);
 }
 

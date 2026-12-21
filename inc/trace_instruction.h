@@ -32,22 +32,25 @@ constexpr char REG_INSTRUCTION_POINTER = 26;
 
 // --- v2 reserved[] contract -------------------------------------------------
 //
-// The v2 tracer populates three of the eight reserved bytes. The record layout
-// is unchanged, so a trace produced before this contract existed simply has
-// them zero -- which is why the presence of an explicit branch type is signalled
-// by a FEATURE BIT and not by reserved[0] being non-zero: 0 is a perfectly valid
-// branch type (BRANCH_DIRECT_JUMP), so a zeroed record is indistinguishable from
-// a record describing a direct jump.
+// A trace produced before this contract existed has zeroes here. Test each
+// feature bit independently. In particular, branch type zero is a valid
+// direct jump and the tracer ID identifies the producer, not the guest ISA.
 //
 // Deliberately no --trace-version bump: the layout did not change, and a version
 // asserted on the command line can disagree with the data. The trace describes
 // itself instead.
 constexpr std::size_t TRACE_RESERVED_BRANCH_TYPE = 0; // value from the branch_type enum
 constexpr std::size_t TRACE_RESERVED_FEATURES = 1;    // bitmask, below
-constexpr std::size_t TRACE_RESERVED_TRACER_ID = 2;   // which pintool wrote the record
+constexpr std::size_t TRACE_RESERVED_TRACER_ID = 2;
+// With EXTENDED_REGISTERS, append these nonzero register IDs to the base
+// arrays. Memory operands keep their original slot limits and offsets.
+constexpr std::size_t TRACE_RESERVED_EXTRA_DESTINATIONS = 3; // [3, 6)
+constexpr std::size_t TRACE_RESERVED_EXTRA_SOURCES = 6;      // [6, 8)
 
 constexpr unsigned char TRACE_FEATURE_EXPLICIT_BRANCH_TYPE = 0x01;
 constexpr unsigned char TRACE_FEATURE_FLAGS_REGISTER = 0x02;
+constexpr unsigned char TRACE_FEATURE_AARCH64 = 0x04;
+constexpr unsigned char TRACE_FEATURE_EXTENDED_REGISTERS = 0x08;
 
 // Detects a record type that carries reserved[] at all -- i.e. v2, but tested by
 // the field itself rather than by record version, so it stays correct if another

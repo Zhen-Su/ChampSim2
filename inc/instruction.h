@@ -100,6 +100,7 @@ struct ooo_model_instr : champsim::program_ordered<ooo_model_instr> {
   champsim::chrono::clock::time_point ready_time{};
 
   bool is_branch = false;
+  bool is_aarch64 = false;
   bool branch_taken = false;
   bool branch_prediction = false;
   bool branch_mispredicted = false; // A branch can be mispredicted even if the direction prediction is correct when the predicted target is not correct
@@ -153,18 +154,31 @@ private:
   template <typename U>
   using has_v2_payload = decltype(std::declval<U>().source_memory_value);
 
-  // Detected separately from has_v2_payload: reserved[] is parsed regardless of
-  // CHAMPSIM_TRACE_MEMORY_VALUES, which only governs whether the memory-value
-  // payload is carried into the core model.
-  template <typename U>
-  using has_reserved = decltype(std::declval<U>().reserved);
-
   template <typename T>
   ooo_model_instr(const T& instr, std::array<uint8_t, 2> local_asid)
       : ip(instr.ip), is_branch(instr.is_branch), branch_taken(instr.branch_taken), asid(local_asid)
   {
     std::remove_copy(std::begin(instr.destination_registers), std::end(instr.destination_registers), std::back_inserter(this->destination_registers), 0);
     std::remove_copy(std::begin(instr.source_registers), std::end(instr.source_registers), std::back_inserter(this->source_registers), 0);
+
+    // Register dependencies apply even when the optional memory payload is
+    // compiled out. A writeback base can appear as both a source and a destination.
+    if constexpr (champsim::is_detected_v<champsim::has_trace_reserved, T>) {
+      const auto features = instr.reserved[champsim::TRACE_RESERVED_FEATURES];
+      is_aarch64 = (features & champsim::TRACE_FEATURE_AARCH64) != 0;
+      if ((features & champsim::TRACE_FEATURE_EXTENDED_REGISTERS) != 0) {
+        auto append = [](auto& registers, auto first, auto last) {
+          for (; first != last; ++first) {
+            if (*first != 0 && std::find(std::begin(registers), std::end(registers), *first) == std::end(registers))
+              registers.push_back(*first);
+          }
+        };
+        const auto* extra_dst = &instr.reserved[champsim::TRACE_RESERVED_EXTRA_DESTINATIONS];
+        const auto* extra_src = &instr.reserved[champsim::TRACE_RESERVED_EXTRA_SOURCES];
+        append(destination_registers, extra_dst, extra_src);
+        append(source_registers, extra_src, std::end(instr.reserved));
+      }
+    }
 
     // Extract the v2 payload in raw-slot order. Compacting here in the same
     // order keeps payload index i aligned with source_memory[i] /
@@ -228,8 +242,8 @@ private:
     // and the direction predictor was never consulted.
     bool explicit_branch_type = false;
     auto traced_branch_type = static_cast<unsigned char>(NOT_BRANCH);
-    if constexpr (champsim::is_detected_v<has_reserved, T>) {
-      if ((instr.reserved[champsim::TRACE_RESERVED_FEATURES] & champsim::TRACE_FEATURE_EXPLICIT_BRANCH_TYPE) != 0) {
+    if constexpr (champsim::is_detected_v<champsim::has_trace_reserved, T>) {
+      if (champsim::has_explicit_branch_type(instr)) {
         traced_branch_type = instr.reserved[champsim::TRACE_RESERVED_BRANCH_TYPE];
         // Range-guard the enum. A corrupt byte, or a future tracer using a value
         // we do not know, must not be cast blindly into branch_type -- fall back
