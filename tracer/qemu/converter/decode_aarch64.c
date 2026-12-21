@@ -90,6 +90,51 @@ static void add_dst(decoded_regs_t *o, uint8_t id)
   else o->reg_overflow = true;
 }
 
+/* Encoded Wn/Xn fields use 31 for the zero register unless the instruction
+ * explicitly allows SP. W and X views share one architectural register. */
+static uint8_t encoded_gpr(uint32_t field)
+{
+  unsigned reg = field & 31u;
+  return reg == 31 ? CS_REG_NONE : (uint8_t)(64 + reg);
+}
+
+/* Capstone's operand access flags vary across aliases and versions. CMP
+ * can write its first input, ADDS can lose Rd, and SXTW/LSR can read the
+ * old Rd. Use the common encoding of each family after Capstone validates
+ * the instruction. This also covers CMN, NEGS, TST, BFI and BFXIL. */
+static bool decode_integer_aliases(decoded_regs_t *o, const uint8_t *bytes)
+{
+  const uint32_t op = bytes[0] | ((uint32_t)bytes[1] << 8) |
+                      ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+  const uint8_t rd = encoded_gpr(op);
+  const uint8_t rn = encoded_gpr(op >> 5);
+  switch (op & 0x7f800000u) {
+    case 0x33000000u: /* BFM merges into the previous Rd. */
+      add_src(o, rd);
+      /* fall through */
+    case 0x13000000u: /* SBFM */
+    case 0x53000000u: /* UBFM */
+      add_src(o, rn);
+      add_dst(o, rd);
+      return true;
+  }
+
+  const bool add_imm = (op & 0x3f800000u) == 0x31000000u; /* ADDS/SUBS */
+  const bool add_reg = (op & 0x3f000000u) == 0x2b000000u; /* shifted or extended */
+  const bool and_imm = (op & 0x7f800000u) == 0x72000000u; /* ANDS */
+  const bool and_reg = (op & 0x7f000000u) == 0x6a000000u; /* ANDS/BICS */
+  if (!add_imm && !add_reg && !and_imm && !and_reg) return false;
+
+  /* Only immediate and extended add/sub forms allow Rn=SP. Rd=31 always
+   * discards the integer result here because all four forms set NZCV. */
+  const bool allows_sp = add_imm || (add_reg && (op & (1u << 21)));
+  add_src(o, allows_sp && !rn ? CS_REG_SP : rn);
+  if (add_reg || and_reg) add_src(o, encoded_gpr(op >> 16));
+  add_dst(o, rd);
+  add_dst(o, CS_REG_FLAGS);
+  return true;
+}
+
 /* Capstone 4 and 5 expand a NEON register list into separate operands but
  * their access flags do not follow the expanded list. A lane load keeps
  * the other lanes, so every vector in the list is also a source. */
@@ -202,6 +247,11 @@ decoded_regs_t decode_aarch64(const uint8_t *bytes, uint8_t size)
   if (n < 1) {
     o.ok = false;
     if (insn) cs_free(insn, n);
+    return o;
+  }
+  if (decode_integer_aliases(&o, bytes)) {
+    o.ok = true;
+    cs_free(insn, n);
     return o;
   }
   cs_arm64 *a = &insn->detail->arm64;
