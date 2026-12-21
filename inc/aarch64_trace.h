@@ -74,10 +74,11 @@ inline uint64_t little_endian(const unsigned char* ptr, unsigned length)
 }
 
 struct metadata {
+  const input_instr_v2& record;
   const unsigned char* bytes;
   unsigned features;
   explicit metadata(const input_instr_v2& raw)
-      : bytes(raw.source_memory_value[0] + TRACE_AARCH64_METADATA_OFFSET), features(raw.reserved[TRACE_RESERVED_FEATURES])
+      : record(raw), bytes(raw.source_memory_value[0] + TRACE_AARCH64_METADATA_OFFSET), features(raw.reserved[TRACE_RESERVED_FEATURES])
   {
   }
 
@@ -99,8 +100,8 @@ struct metadata {
       mem.append(vas[slot], pas[slot], widths[slot], valid, io);
     }
     if (present() && (features & TRACE_FEATURE_EXTRA_MEMORY) != 0) {
-      for (unsigned i = 0; i < 2; ++i) {
-        const auto* extra = bytes + 12 + 18 * i;
+      for (unsigned i = 0; i < 5; ++i) {
+        const auto* extra = record.source_memory_value[i / 2] + TRACE_AARCH64_METADATA_OFFSET + 12 + 18 * (i % 2);
         const auto size = extra[16], flags = extra[17];
         if (!size || ((flags & 1) != 0) != write)
           continue;

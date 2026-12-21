@@ -83,7 +83,7 @@ enum {
   META_ASID = 10,
   META_EXTRA_MEMORY = 12,
   EXTRA_MEMORY_SIZE = 18,
-  EXTRA_MEMORY_SLOTS = 2,
+  EXTRA_MEMORY_SLOTS = 5, /* up to seven raw stores, two in the base slots */
 };
 
 /* Tracer identity. 2 and 3 are the champsim-infra pintools (v2 and v3); 4 is
@@ -141,8 +141,9 @@ _Static_assert(sizeof(input_instr_v2) == 512, "input_instr_v2 must be 512 bytes"
 _Static_assert(offsetof(input_instr_v2, destination_memory_pa) == 64, "unexpected PA offset");
 _Static_assert(offsetof(input_instr_v2, reserved) == 120, "unexpected branch metadata offset");
 _Static_assert(offsetof(input_instr_v2, source_memory_value) == 128, "unexpected values offset");
-_Static_assert(TRACE_AARCH64_METADATA_OFFSET + META_EXTRA_MEMORY + EXTRA_MEMORY_SIZE * EXTRA_MEMORY_SLOTS == MAX_MEM_VALUE_SIZE,
-               "A64 metadata must fit exactly in the first source value slot");
+_Static_assert(TRACE_AARCH64_METADATA_OFFSET + META_EXTRA_MEMORY + EXTRA_MEMORY_SIZE * 2 == MAX_MEM_VALUE_SIZE,
+               "two extra memory descriptors must fit in each source value tail");
+_Static_assert(EXTRA_MEMORY_SLOTS <= 2 * NUM_INSTR_SOURCES, "too many extra memory descriptors");
 _Static_assert(TRACE_RESERVED_EXTRA_DESTINATIONS + MAX_DECODED_DESTINATIONS - NUM_INSTR_DESTINATIONS <= TRACE_RESERVED_EXTRA_SOURCES,
                "extra destination registers overlap extra sources");
 _Static_assert(TRACE_RESERVED_EXTRA_SOURCES + MAX_DECODED_SOURCES - NUM_INSTR_SOURCES <= sizeof(((input_instr_v2 *)0)->reserved),
@@ -871,10 +872,12 @@ int main(int argc, char **argv)
           stats.mem_overflow++;
           continue;
         }
-        /* Preserve overflow accesses in callback order. There is no room
-         * for their values. A width of zero denotes an unused slot. */
+        /* Preserve all seven possible raw addresses and widths. Extra
+         * descriptors omit values. A width of zero denotes an unused slot. */
         rec.reserved[TRACE_RESERVED_FEATURES] |= TRACE_FEATURE_EXTRA_MEMORY;
-        uint8_t *extra = meta + META_EXTRA_MEMORY + EXTRA_MEMORY_SIZE * extras++;
+        uint8_t *extra = rec.source_memory_value[extras / 2] + TRACE_AARCH64_METADATA_OFFSET +
+                         META_EXTRA_MEMORY + EXTRA_MEMORY_SIZE * (extras % 2);
+        ++extras;
         memcpy(extra, &op->addr, 8);
         memcpy(extra + 8, &pa, 8);
         extra[16] = op->size;

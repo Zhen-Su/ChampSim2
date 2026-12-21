@@ -156,6 +156,46 @@ TEST_CASE_METHOD(memory_core, "A64 address spaces separate DIB entries and virtu
   CHECK(core.SQ[0].lq_depend_on_me.empty());
 }
 
+TEST_CASE_METHOD(memory_core, "A64 records with seven stores preserve every address in callback order")
+{
+  auto raw = arm_access(0x1000, 0x2000, 8, true);
+  raw.destination_memory[1] = 0x1008;
+  raw.destination_memory_size[1] = 8;
+  raw.reserved[1] |= champsim::TRACE_FEATURE_EXTRA_MEMORY;
+  for (uint8_t i = 0; i < 5; ++i) {
+    auto* slot = raw.source_memory_value[i / 2] + 28 + 18 * (i % 2);
+    slot[0] = static_cast<uint8_t>(16 + 8 * i);
+    slot[1] = 0x10;
+    slot[16] = 8;
+    slot[17] = 1;
+  }
+  auto& instr = enqueue(raw);
+  CHECK(instr.num_stores() == 7);
+  REQUIRE(core.SQ.size() == 7);
+  for (std::size_t i = 0; i < 7; ++i)
+    CHECK(core.SQ.at(i).virtual_address == champsim::address{0x1000 + 8 * i});
+}
+
+#if CHAMPSIM_TRACE_MEMORY_VALUES
+TEST_CASE("A64 execution values require a captured load result and never expose metadata")
+{
+  auto raw = arm_access(0x1000, 0x2000, 8);
+  raw.destination_registers[0] = 64;
+  auto* meta = raw.source_memory_value[0] + 16;
+  meta[0] = 0x20;
+  meta[2] = 0x40;
+  meta[3] = 0xf9; // LDR X0,[X1]
+  CHECK_FALSE((ooo_model_instr{0, raw}.arm_load_value_valid));
+  meta[8] = 1;
+  CHECK((ooo_model_instr{0, raw}.arm_load_value_valid));
+  meta[0] = 0xff;
+  meta[1] = 0x87;
+  meta[3] = 0xf8; // LDR XZR,[SP],#8
+  raw.destination_registers[0] = champsim::REG_STACK_POINTER;
+  CHECK_FALSE((ooo_model_instr{0, raw}.arm_load_value_valid));
+}
+#endif
+
 TEST_CASE_METHOD(memory_core, "A64 pair AGU wakes the base before either data result is available")
 {
   champsim::runtime_config cfg;

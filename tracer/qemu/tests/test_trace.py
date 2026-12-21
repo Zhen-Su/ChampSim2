@@ -71,15 +71,15 @@ class Conversion(unittest.TestCase):
         mmio = pack("<QQBB", 0x3000, 0xBEEF, 4, 12)
         op = 0x4CDF2080
         raw = (HEADER + insn(0x1000, op, [zero, invalid, mmio, LOAD, zero, mmio])
-               + insn(0x1004, 0x4C852080, [STORE, STORE, STORE, STORE, STORE])
+               + insn(0x1004, 0x4C852080, [STORE] * 7)
                + insn(0x1008, 0xD503201F))  # NOP
         with tempfile.TemporaryDirectory() as tmp:
             src, dst = Path(tmp) / "in.raw", Path(tmp) / "out.zst"
             src.write_bytes(raw)
             result = subprocess.run([CONVERT, src, dst], check=True, capture_output=True)
-            self.assertRegex(result.stdout, rb"Extra memory ops:\s+4\b")
-            self.assertRegex(result.stdout, rb"Mem op overflows:\s+1\b")
-            self.assertIn(b"WARNING", result.stderr)
+            self.assertRegex(result.stdout, rb"Extra memory ops:\s+7\b")
+            self.assertRegex(result.stdout, rb"Mem op overflows:\s+0\b")
+            self.assertNotIn(b"WARNING", result.stderr)
             blob = subprocess.check_output(["zstd", "-dc", dst])
             read, write, nop = blob[:512], blob[512:1024], blob[1024:]
             self.assertEqual(read[121], 0x5F)
@@ -91,6 +91,8 @@ class Conversion(unittest.TestCase):
             self.assertEqual(write[121], 0x5F)
             self.assertEqual(write[148:154], bytes([0, 0, 0, 3, 0, 3]))
             self.assertEqual(write[156:192], pack("<QQBB", 0x4000, 0, 8, 5) * 2)
+            self.assertEqual(write[220:256], write[156:192])
+            self.assertEqual(write[284:302], write[156:174])
             self.assertEqual(nop[121], 0x17)
             self.assertEqual(nop[144:192], pack("<I44x", 0xD503201F))
 
