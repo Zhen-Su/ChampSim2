@@ -38,6 +38,9 @@ import sys
 args = sys.argv[1:]
 if "--hide-heartbeat" in args:
     args.remove("--hide-heartbeat")
+single_pass = "--no-repeat" in args
+if single_pass:
+    args.remove("--no-repeat")
 assert args[-2] == "--"
 trace = Path(args[-1])
 assert trace.is_absolute()
@@ -49,7 +52,9 @@ options = [
     common + ["--config", str(folder / "override.toml"), "--set",
               "cache.cpu0_l1d.prefetcher=next_line", "--set", "ooo_cpu.cpu0.rob_size=180"],
 ]
-assert args[-10:-3] == ["--trace-version", "2", "-w", "10", "-i", "100", "--toml"]
+warmup, requested = (int(args[-7]), int(args[-5])) if single_pass else (10, 100)
+retired = requested if single_pass else 103
+assert args[-10:-3] == ["--trace-version", "2", "-w", str(warmup), "-i", str(requested), "--toml"]
 cycles = int(trace.read_text().split()[options.index(args[:-10])])
 if cycles == 0:
     import time
@@ -61,12 +66,14 @@ command_line = {json.dumps(" ".join(sys.argv))}
 schema_version = 1
 num_cpus = 1
 trace_version = 2
-warmup_instructions = 10
-simulation_instructions = 100
+warmup_instructions = {warmup}
+simulation_instructions = {requested}
+no_repeat = {json.dumps(single_pass)}
+trace_reopens.cpu0 = 0
 [phase.simulation.trace]
 cpu0 = {json.dumps(str(trace))}
 [phase.simulation.roi.core.cpu0]
-instructions = 103
+instructions = {retired}
 cycles = {cycles}
 ipc = {103/cycles:.2f}
 total_branches = 20
@@ -141,6 +148,73 @@ class AutoChampCLI(unittest.TestCase):
         self.cli("run", self.plan, "-o", self.out, "--dry-run")
         self.assertFalse(self.out.exists())
         self.assertFalse(list(self.cwd.rglob("*.launched")))
+
+    def weighted(self):
+        with (self.out / "weighted.csv").open(encoding="utf-8-sig", newline="") as f:
+            return {(row["workload"], row["config"]): row for row in csv.DictReader(f)}
+
+    def test_simpoint_weights_follow_cluster_ids_and_survive_offline_collection(self):
+        weights = self.cwd / "test.weights"
+        weights.write_text("0.75 1\n0.25 0 # order does not matter\n")
+        self.cli("run", self.plan, "-o", self.out, "--simpoint-weights", weights, "--workload", "app")
+        summary = self.rows()
+        self.assertEqual(summary[str(self.a), "base"]["cluster"], "0")
+        self.assertEqual(summary[str(self.b), "base"]["weight"], "0.75")
+        result = self.weighted()
+        base_cycles = 0.25 * 64 + 0.75 * 75
+        tuned_cycles = 0.25 * 32 + 0.75 * 150
+        self.assertAlmostEqual(float(result["app", "base"]["ipc"]), 100 / base_cycles)
+        self.assertAlmostEqual(float(result["app", "tuned"]["ipc_speedup"]), base_cycles / tuned_cycles)
+        self.assertEqual(result["app", "base"]["llc_load_mpki"], "")
+        weights.unlink()
+        self.binary.unlink()
+        (self.out / "weighted.csv").unlink()
+        self.cli("collect", self.out)
+        self.assertEqual(self.weighted(), result)
+
+    def test_per_segment_lengths_and_partial_failure_do_not_bias_aggregate(self):
+        self.a.write_text("-1 32")
+        self.plan.write_text(PLAN.replace(
+            'traces = ["same.champsim2.zst", "other dir/same.champsim2.zst"]', """
+[[segment]]
+workload = "alpha"
+trace = "same.champsim2.zst"
+weight = 1
+[[segment]]
+workload = "alpha"
+trace = "other dir/same.champsim2.zst"
+warmup = 5
+instructions = 200
+weight = 3
+[[segment]]
+workload = "beta"
+trace = "third.champsim2.zst"
+"""))
+        (self.plan.parent / "third.champsim2.zst").write_text("72 36")
+        self.cli("run", self.plan, "-o", self.out, success=False)
+        result = self.weighted()
+        self.assertEqual(result["alpha", "base"]["status"], "failed")
+        self.assertEqual(result["alpha", "base"]["ipc"], "")
+        self.assertEqual(result["alpha", "tuned"]["ipc_speedup"], "")
+        self.assertAlmostEqual(float(result["alpha", "tuned"]["ipc"]), 1 / (0.25 * 32 / 100 + 0.75 * 150 / 200))
+        self.assertEqual(float(result["beta", "tuned"]["ipc_speedup"]), 2)
+
+    def test_rejects_invalid_weights_before_launch(self):
+        weights = self.cwd / "bad.weights"
+        for text in ("0.2 0", "1 0\n1 0", "-1 0\n1 1", "nan 0\n1 1", "1 0\n1 2"):
+            weights.write_text(text)
+            self.cli("run", self.plan, "-o", self.out, "--simpoint-weights", weights, success=False)
+            self.assertFalse(self.out.exists())
+        self.plan.write_text("no_repeat = 1\n" + PLAN)
+        self.cli("run", self.plan, "-o", self.out, success=False)
+        self.assertFalse(self.out.exists())
+
+    def test_no_repeat_verifies_no_reopens(self):
+        self.cli("run", self.plan, self.a, "-o", self.out, "--no-repeat")
+        first = self.out / "00001/stats.toml"
+        first.write_text(first.read_text().replace("trace_reopens.cpu0 = 0", "trace_reopens.cpu0 = 1"))
+        self.cli("collect", self.out, success=False)
+        self.assertEqual(self.rows()[str(self.a), "base"]["status"], "failed")
 
     def test_timeout_does_not_fabricate_baseline(self):
         self.a.write_text("0 32")

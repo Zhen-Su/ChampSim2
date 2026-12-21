@@ -10,6 +10,11 @@ FIELDS = (
     "instructions", "cycles", "ipc", "total_branches", "total_mispredicts",
     "branch_mpki", "branch_accuracy_pct",
     *(f"{level}_load_{field}" for level in _CACHES for field in ("hit", "miss", "hit_pct", "miss_pct")),
+    *(f"{level}_load_mpki" for level in _CACHES),
+)
+WEIGHTED_FIELDS = (
+    "measured_instructions", "cpi", "ipc", "branch_mpki", "branch_accuracy_pct",
+    *(f"{level}_load_{field}" for level in _CACHES for field in ("mpki", "hit_pct", "miss_pct")),
 )
 
 
@@ -34,7 +39,8 @@ def _counter(table: dict, key: str, *, positive: bool = False) -> int:
 
 
 def read_stats(path: Path, *, trace_version: int, warmup: int, instructions: int, trace: str,
-               metrics: tuple[str, ...] = (), command_line: str | None = None) -> dict[str, object]:
+               metrics: tuple[str, ...] = (), command_line: str | None = None,
+               no_repeat: bool = False) -> dict[str, object]:
     """Validate run identity and compute ratios from unrounded counters.
 
     Undefined percentages and unavailable cache measurements are None, which
@@ -72,6 +78,11 @@ def read_stats(path: Path, *, trace_version: int, warmup: int, instructions: int
     retired = _counter(core, "instructions", positive=True)
     if retired < instructions:
         raise ValueError(f"Only {retired} ROI instructions retired, expected at least {instructions}")
+    if no_repeat:
+        if meta.get("no_repeat") is not True or _counter(_table(meta, "trace_reopens"), "cpu0") != 0:
+            raise ValueError("Expected single-pass statistics with no trace reopens")
+        if retired != instructions:
+            raise ValueError(f"Single pass retired {retired} instructions, expected exactly {instructions}")
     cycles = _counter(core, "cycles", positive=True)
     branches = _counter(core, "total_branches")
     misses = _counter(core, "total_mispredicts")
@@ -95,6 +106,9 @@ def read_stats(path: Path, *, trace_version: int, warmup: int, instructions: int
         row[f"{level}_load_miss"] = misses
         row[f"{level}_load_hit_pct"] = 100 * hits / loads if loads else None
         row[f"{level}_load_miss_pct"] = 100 * misses / loads if loads else None
+    for level in _CACHES:
+        misses = row[f"{level}_load_miss"]
+        row[f"{level}_load_mpki"] = 1000 * misses / retired if misses is not None else None
 
     for metric in metrics:
         value = document["phase"]["simulation"]["roi"]
@@ -106,3 +120,40 @@ def read_stats(path: Path, *, trace_version: int, warmup: int, instructions: int
             raise ValueError(f"Expected a numeric ROI metric for {metric!r}")
         row[metric] = None if isinstance(value, float) and math.isnan(value) else value
     return row
+
+
+def weighted_stats(rows):
+    """Combine one workload/configuration using instruction shares, not time shares."""
+    # Each weight represents a fraction of the workload's dynamic instructions.
+    # For contiguous segments without weights, use measured instruction counts.
+    weights = [row["instructions"] if row["weight"] is None else row["weight"] for row in rows]
+    if not all(type(w) in (int, float) and math.isfinite(w) and w > 0 for w in weights):
+        raise ValueError("Invalid segment weight")
+    # Scaling first also allows large, unnormalized weights without overflowing their sum.
+    largest = max(weights)
+    shares = [w / largest for w in weights]
+    total = math.fsum(shares)
+    scales = [share / total / row["instructions"] for share, row in zip(shares, rows)]
+
+    def rate(counter):
+        return math.fsum(scale * row[counter] for scale, row in zip(scales, rows))
+
+    cpi = rate("cycles")
+    branches = rate("total_branches")
+    mispredicts = rate("total_mispredicts")
+    result = {
+        "measured_instructions": sum(row["instructions"] for row in rows),
+        "cpi": cpi,
+        "ipc": 1 / cpi,
+        "branch_mpki": 1000 * mispredicts,
+        "branch_accuracy_pct": 100 * (branches - mispredicts) / branches if branches else None,
+    }
+    for level in _CACHES:
+        prefix = f"{level}_load_"
+        hits, misses = (rate(key) if all(row[key] is not None for row in rows) else None
+                        for key in (prefix + "hit", prefix + "miss"))
+        loads = hits + misses if hits is not None and misses is not None else None
+        result[prefix + "mpki"] = 1000 * misses if misses is not None else None
+        result[prefix + "hit_pct"] = 100 * hits / loads if loads else None
+        result[prefix + "miss_pct"] = 100 * misses / loads if loads else None
+    return result

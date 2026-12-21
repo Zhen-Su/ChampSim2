@@ -4,8 +4,10 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
+from collections import defaultdict
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import shlex
@@ -15,13 +17,15 @@ import tempfile
 import time
 import tomllib
 
-from stats import FIELDS, read_stats
+from stats import FIELDS, WEIGHTED_FIELDS, read_stats, weighted_stats
 
 
 HERE = Path(__file__).resolve().parent
 PLAN_KEYS = {"binary", "jobs", "warmup", "instructions", "trace_version", "traces",
-             "files", "baseline", "config", "metrics"}
+             "files", "baseline", "config", "metrics", "no_repeat", "segment"}
 COLUMNS = ("job", "config", "trace", "status", "error", "seconds", "ipc_speedup", *FIELDS)
+SEGMENT_COLUMNS = ("workload", "cluster", "weight")
+WEIGHTED_COLUMNS = ("workload", "config", "segments", "status", "error", "ipc_speedup", *WEIGHTED_FIELDS)
 
 
 def check_keys(table, allowed, label):
@@ -56,6 +60,73 @@ def input_file(base, filename):
     return str(path)
 
 
+def workload_name(name):
+    if not isinstance(name, str) or not name.strip() or name.lstrip().startswith(("=", "+", "-", "@")):
+        raise ValueError(f"Expected a nonempty spreadsheet-safe workload name, got {name!r}")
+    return name
+
+
+def weight(value):
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"Expected a finite positive segment weight, got {value!r}")
+    return value
+
+
+def simpoint_weights(path, size):
+    """Read the SimPoint weight/cluster format. File order is immaterial."""
+    weights = {}
+    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        text = line.partition("#")[0].strip()
+        if not text:
+            continue
+        try:
+            fraction, cluster = text.split()
+            index = int(cluster)
+            value = weight(float(fraction))
+        except ValueError as exc:
+            raise ValueError(f"{path}:{number}: expected a positive weight and a cluster ID") from exc
+        if not 0 <= index < size or index in weights:
+            raise ValueError(f"{path}:{number}: duplicate or out-of-range cluster ID {index}")
+        weights[index] = value
+    if len(weights) != size:
+        raise ValueError(f"Expected one SimPoint weight per trace, got {len(weights)} for {size} traces")
+    return weights
+
+
+def trace_inputs(plan, args, base):
+    segments = {}
+    if "segment" in plan:
+        if args.traces or "traces" in plan or args.simpoint_weights or args.workload is not None:
+            raise ValueError("Use [[segment]] alone, without trace overrides, traces or SimPoint flags")
+        if not isinstance(plan["segment"], list) or not plan["segment"]:
+            raise ValueError("Expected one or more [[segment]] tables")
+        weighted = {}
+        for segment in plan["segment"]:
+            check_keys(segment, {"workload", "trace", "weight", "warmup", "instructions"}, "segment")
+            name = workload_name(segment.get("workload"))
+            path = input_file(base, segment.get("trace"))
+            if path in segments:
+                raise ValueError(f"Duplicate segment trace: {path}")
+            if weighted.setdefault(name, "weight" in segment) != ("weight" in segment):
+                raise ValueError(f"Supply weights for every segment of {name!r}, or none")
+            info = {"workload": name, "weight": weight(segment["weight"]) if "weight" in segment else None}
+            for key, minimum in (("warmup", 0), ("instructions", 1)):
+                if key in segment:
+                    info[key] = count(segment[key], key, minimum)
+            segments[path] = info
+        return list(segments), segments
+
+    traces = ([input_file(Path.cwd(), name) for name in args.traces] if args.traces else
+              [input_file(base, name) for name in strings(plan, "traces")])
+    if args.simpoint_weights:
+        name = workload_name(args.workload if args.workload is not None else args.simpoint_weights.stem)
+        weights = simpoint_weights(args.simpoint_weights, len(traces))
+        segments = {path: {"workload": name, "cluster": i, "weight": weights[i]} for i, path in enumerate(traces)}
+    elif args.workload is not None:
+        raise ValueError("--workload requires --simpoint-weights")
+    return traces, segments
+
+
 def prepare(args):
     plan_path = args.plan.resolve()
     base = plan_path.parent
@@ -78,8 +149,11 @@ def prepare(args):
     if not os.access(binary, os.X_OK):
         raise ValueError(f"Simulator is not executable: {binary}")
 
-    traces = ([input_file(Path.cwd(), name) for name in args.traces] if args.traces else
-              [input_file(base, name) for name in strings(plan, "traces")])
+    traces, segments = trace_inputs(plan, args, base)
+    no_repeat = plan.get("no_repeat", bool(segments))
+    if type(no_repeat) is not bool:
+        raise ValueError("no_repeat must be a boolean")
+    no_repeat = no_repeat or args.no_repeat
     if not traces or len({Path(path).resolve() for path in traces}) != len(traces):
         raise ValueError("Supply at least one trace, with no duplicate paths")
     for trace in traces:
@@ -92,7 +166,7 @@ def prepare(args):
 
     metrics = strings(plan, "metrics")
     if len(set(metrics)) != len(metrics) or any(
-        key in COLUMNS or not all(part.isidentifier() for part in key.split(".")) for key in metrics
+        key in (*COLUMNS, *SEGMENT_COLUMNS) or not all(part.isidentifier() for part in key.split(".")) for key in metrics
     ):
         raise ValueError("metrics must contain unique dotted ROI paths, e.g. cache.llc.prefetch.useful")
 
@@ -127,13 +201,16 @@ def prepare(args):
     for name, flags in variants.items():
         for trace in traces:
             directory = out / f"{len(jobs) + 1:05d}"
+            segment = segments.get(trace, {})
             argv = [binary, *flags, "--trace-version", str(version), "--hide-heartbeat",
-                    "-w", str(warmup), "-i", str(instructions),
+                    *(["--no-repeat"] if no_repeat else []),
+                    "-w", str(segment.get("warmup", warmup)), "-i", str(segment.get("instructions", instructions)),
                     "--toml", str(directory / "stats.toml"), "--", trace]
             jobs.append({"config": name, "trace": trace, "argv": argv})
 
     return out, {"format": 1, "cwd": str(Path.cwd()), "workers": workers, "timeout": args.timeout,
                  "warmup": warmup, "instructions": instructions, "trace_version": version,
+                 "no_repeat": no_repeat, "segments": segments,
                  "baseline": baseline, "metrics": metrics, "jobs": jobs}
 
 
@@ -156,12 +233,49 @@ def simulate(directory, job, timeout):
     return error
 
 
+def write_csv(path, columns, rows):
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8-sig", newline="", delete=False) as stream:
+        writer = csv.DictWriter(stream, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(rows)
+    Path(stream.name).replace(path)
+
+
+def weighted_summary(rows, segments, baseline):
+    """Produce one row per workload and configuration. Never discard failed samples."""
+    expected = defaultdict(set)
+    for trace, segment in segments.items():
+        expected[segment["workload"]].add(trace)
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[row["workload"], row["config"]].append(row)
+    combined = []
+    baseline_ipc = {}
+    for (name, config), group in grouped.items():
+        if len(group) != len(expected[name]) or {row["trace"] for row in group} != expected[name]:
+            raise ValueError(f"Missing or duplicate segments in manifest for {name!r}, {config!r}")
+        result = {"workload": name, "config": config, "segments": len(group), "status": "ok"}
+        failed = [row["job"] for row in group if row["status"] != "ok"]
+        if failed:
+            result.update(status="failed", error=f"Failed jobs: {', '.join(failed)}")
+        else:
+            result.update(weighted_stats(group))
+            if config == baseline:
+                baseline_ipc[name] = result["ipc"]
+        combined.append(result)
+    for row in combined:
+        if row["status"] == "ok" and row["workload"] in baseline_ipc:
+            row["ipc_speedup"] = row["ipc"] / baseline_ipc[row["workload"]]
+    return combined
+
+
 def collect(out):
     # Rebuild from local run artifacts only. Never execute commands from a saved manifest.
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     if manifest["format"] != 1 or not manifest["jobs"]:
         raise ValueError("Unsupported or empty AutoChamp manifest")
     metrics = tuple(manifest["metrics"])
+    segments = manifest.get("segments", {})
     baseline_ipc = {}
     rows = []
     failed = 0
@@ -169,13 +283,18 @@ def collect(out):
         directory = out / f"{index:05d}"
         row = {"job": directory.name, "config": job["config"], "trace": job["trace"],
                "status": "ok", "error": ""}
+        segment = segments[job["trace"]] if segments else {}
+        if segments:
+            row.update({key: segment.get(key) for key in SEGMENT_COLUMNS})
         try:
             status = json.loads((directory / "status.json").read_text(encoding="utf-8"))
             row["seconds"] = status["seconds"]
             if status["error"]:
                 raise ValueError(status["error"])
             row.update(read_stats(directory / "stats.toml", trace_version=manifest["trace_version"],
-                                  warmup=manifest["warmup"], instructions=manifest["instructions"],
+                                  warmup=segment.get("warmup", manifest["warmup"]),
+                                  instructions=segment.get("instructions", manifest["instructions"]),
+                                  no_repeat=manifest.get("no_repeat", False),
                                   trace=job["trace"], metrics=metrics, command_line=" ".join(job["argv"])))
             if job["config"] == manifest["baseline"]:
                 baseline_ipc[job["trace"]] = row["ipc"]
@@ -190,11 +309,11 @@ def collect(out):
             row["ipc_speedup"] = row["ipc"] / baseline_ipc[row["trace"]]
 
     summary = out / "summary.csv"
-    with tempfile.NamedTemporaryFile(dir=out, mode="w", encoding="utf-8-sig", newline="", delete=False) as stream:
-        writer = csv.DictWriter(stream, fieldnames=(*COLUMNS, *metrics))
-        writer.writeheader()
-        writer.writerows(rows)
-    Path(stream.name).replace(summary)
+    write_csv(summary, (*COLUMNS, *metrics, *(SEGMENT_COLUMNS if segments else ())), rows)
+    if segments:
+        weighted = weighted_summary(rows, segments, manifest["baseline"])
+        write_csv(out / "weighted.csv", WEIGHTED_COLUMNS, weighted)
+        print(f"Weighted results: {out / 'weighted.csv'}")
     print(f"{len(rows) - failed} succeeded, {failed} failed. Summary: {summary}")
     return int(bool(failed))
 
@@ -239,11 +358,14 @@ def main():
     launch.add_argument("plan", type=Path, help="experiment plan in TOML")
     launch.add_argument("traces", nargs="*", metavar="TRACE", help="override the plan's trace list")
     launch.add_argument("--binary", help="override the simulator executable")
+    launch.add_argument("--no-repeat", action="store_true", help="fail if any trace cannot supply the requested window in one pass")
+    launch.add_argument("--simpoint-weights", type=Path, help="SimPoint weights file, one trace per cluster in cluster ID order")
+    launch.add_argument("--workload", help="workload name when using --simpoint-weights (defaults to the weights filename stem)")
     launch.add_argument("-o", "--output", type=Path, help="new directory (default: tools/autochamp/results/<timestamp>)")
     launch.add_argument("-j", "--jobs", type=int, help="maximum concurrent simulations")
     launch.add_argument("--timeout", type=int, help="wall-clock limit per simulation in seconds")
     launch.add_argument("--dry-run", action="store_true", help="check inputs and show commands without writing files")
-    gather = commands.add_parser("collect", help="regenerate summary.csv without rerunning simulations")
+    gather = commands.add_parser("collect", help="regenerate summary.csv and any weighted.csv without rerunning simulations")
     gather.add_argument("output", type=Path, help="existing AutoChamp run directory")
     args = parser.parse_args()
     try:

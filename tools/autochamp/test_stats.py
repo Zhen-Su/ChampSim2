@@ -2,7 +2,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from stats import FIELDS, read_stats
+from stats import FIELDS, WEIGHTED_FIELDS, read_stats, weighted_stats
 
 
 SAMPLE = """
@@ -66,6 +66,7 @@ class StatsTests(unittest.TestCase):
         """)
         self.assertEqual(row["l1d_load_hit_pct"], 87.5)
         self.assertEqual(row["l1d_load_miss_pct"], 12.5)
+        self.assertAlmostEqual(row["l1d_load_mpki"], 1000 / 100001)
         self.assertEqual(row["l2c_load_hit"], 0)
         self.assertIsNone(row["l2c_load_hit_pct"])
         self.assertIsNone(row["l2c_load_miss_pct"])
@@ -76,6 +77,29 @@ class StatsTests(unittest.TestCase):
         row = self.read(SAMPLE.replace("5858", "0").replace("226", "0"))
         self.assertEqual(row["branch_mpki"], 0)
         self.assertIsNone(row["branch_accuracy_pct"])
+
+    def test_weighted_cpi_and_ratios_use_instruction_shares(self):
+        rows = []
+        for insns, cycles, branches, wrong, hits, misses, weight in (
+                (100, 50, 10, 2, 5, 5, 1), (200, 500, 20, 10, 90, 10, 3)):
+            row = dict.fromkeys(FIELDS)
+            row.update(instructions=insns, cycles=cycles, total_branches=branches, total_mispredicts=wrong,
+                       l1d_load_hit=hits, l1d_load_miss=misses, weight=weight)
+            rows.append(row)
+        result = weighted_stats(rows)
+        self.assertEqual(tuple(result), WEIGHTED_FIELDS)
+        self.assertAlmostEqual(result["ipc"], 0.5)
+        self.assertAlmostEqual(result["branch_mpki"], 42.5)
+        self.assertAlmostEqual(result["branch_accuracy_pct"], 57.5)
+        self.assertAlmostEqual(result["l1d_load_mpki"], 50)
+        self.assertAlmostEqual(result["l1d_load_hit_pct"], 87.5)
+        self.assertIsNone(result["llc_load_mpki"])
+        for row in rows:
+            row["weight"] = None
+        result = weighted_stats(rows)
+        self.assertAlmostEqual(result["ipc"], 300 / 550)
+        self.assertAlmostEqual(result["branch_mpki"], 1000 * 12 / 300)
+        self.assertAlmostEqual(result["l1d_load_hit_pct"], 100 * 95 / 110)
 
     def test_extra_roi_fields(self):
         text = SAMPLE + """

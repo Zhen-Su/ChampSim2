@@ -2,6 +2,7 @@
 # Supply traces with opcode metadata and guest physical addresses.
 files = ["../../configs/arm64.toml"]
 trace_version = 2
+no_repeat = true
 warmup = 10_000
 instructions = 100_000
 jobs = 2

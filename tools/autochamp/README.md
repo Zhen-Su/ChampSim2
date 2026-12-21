@@ -53,6 +53,53 @@ Check the opcode and fragment counts in `summary.csv` before interpreting
 cycle differences. Generic execution also disables pair splitting by opcode.
 The runs use fixed instruction streams and illustrative timing parameters.
 
+## Combine segments and SimPoint samples
+
+Use one converted trace per sample, including that sample's warmup.
+For a single workload with a SimPoint weights file, supply trace paths
+in cluster ID order, starting with cluster 0. The file has a positive
+weight followed by an integer cluster ID on each line, for example
+`0.75 1` and `0.25 0`. File order does not matter. IDs must be unique
+and cover all traces. The workload name defaults to the file stem.
+
+```bash
+python3 tools/autochamp/autochamp.py run tools/autochamp/arm64.toml \
+  /data/c0.champsim2.zst /data/c1.champsim2.zst \
+  --simpoint-weights /data/example.weights --workload example -o runs/weighted-01
+```
+
+For multiple workloads, replace the plan's `traces` list with
+`[[segment]]` tables. Keep the top-level `instructions` default and
+the `[[config]]` tables. Each segment can override `warmup` and
+`instructions`. Supply either positive relative weights for every segment
+of a workload, or omit all its weights to use actual measured instruction
+counts. This second mode fits nonoverlapping portions of the same run.
+Inline segments cannot be combined with trace overrides or SimPoint flags.
+
+```toml
+[[segment]]
+workload = "example"
+trace = "/data/c0.champsim2.zst"
+weight = 0.25
+
+[[segment]]
+workload = "example"
+trace = "/data/c1.champsim2.zst"
+weight = 0.75
+instructions = 200000
+```
+
+Both modes retain each sample in `summary.csv` and write a separate
+`weighted.csv` row per workload and configuration. For normalized
+instruction shares `w`, the tool computes `CPI = sum(w * cycles / retired)`
+and `IPC = 1 / CPI`. Branch MPKI and cache load MPKI use weighted misses
+per instruction times 1,000. Accuracy and hit percentages use ratios of
+weighted event rates. Speedups compare aggregate IPC on the same workload.
+Custom metrics stay in the sample CSV because their units may differ.
+If any job fails, that workload and configuration get a failed aggregate
+with no estimates. `collect` rebuilds both files from the saved batch.
+This tool consumes existing samples. Sampling and clustering run separately.
+
 ## Write an experiment plan
 
 The following plan compares two ROB sizes using a common machine description.
@@ -78,8 +125,12 @@ set = ["ooo_cpu.cpu0.rob_size=384"]
 ```
 
 - Set `instructions` to the positive number of retired instructions to
-  measure per job. `warmup` defaults to zero. Keep their sum within each
-  trace if you want to avoid replaying the trace.
+  measure per job. `warmup` defaults to zero.
+- Set `no_repeat = true` or add `--no-repeat` to require a single pass with
+  exact warmup and measurement lengths. The simulator drains warmup
+  instructions before admitting the measured window. A short trace fails.
+  The AArch64 plan enables this option. Segmented runs default to it, and
+  other plans retain the simulator's normal replay policy.
 - `trace_version` applies to the whole plan. Use `2` (default) for
   `.champsim2.zst` and `1` for legacy traces. Convert QEMU raw files first.
   Positional trace paths replace the plan's `traces` list.
@@ -115,13 +166,14 @@ the full trace path, configuration, status, error, wall time and ROI counters.
 | `ipc` | Actual retired instructions divided by cycles |
 | `ipc_speedup` | IPC divided by the named baseline's IPC for the same trace. A value of 1.05 means a 5% increase. |
 | `branch_mpki` | Branch mispredictions per 1,000 retired instructions |
+| `{l1d,l2c,llc}_load_mpki` | Load misses per 1,000 retired instructions |
 | `branch_accuracy_pct` | Percentage of correctly predicted branches |
 | `{l1d,l2c,llc}_load_hit_pct` | Load hits divided by load hits plus load misses, in percent |
 
-Default ratios use the underlying counters. ChampSim may retire a few extra
-instructions on the last cycle. Undefined ratios and missing optional cache
+Default ratios use the underlying counters. Without single-pass mode, ChampSim
+may retire a few extra instructions on the last cycle. Undefined ratios and missing optional cache
 statistics are blank. Speedup is blank when `baseline` is omitted or fails
-for that trace. Each trace stands alone, with no implicit SimPoint weighting.
+for that trace. Plain trace lists stay independent unless you request weighting.
 
 A failed process, timeout, missing file or mismatched result leaves a failed
 row and a nonzero command exit code. Other jobs can complete. Inspect the
