@@ -36,6 +36,23 @@ directory under `tools/autochamp/results/`. A dry run verifies file paths and
 plan structure, then prints the commands without starting any simulator.
 ChampSim checks the module names and runtime keys when it starts.
 
+## Compare AArch64 timing options
+
+The [AArch64 plan](arm64.toml) runs the example core and three controls.
+Each control changes one setting. They use synthetic page mappings, disable
+ordering stalls, or select generic execution timing, respectively. Use a
+recent [converted A64 trace](../../docs/arm64.md) with captured guest PAs
+and at least 110,000 instructions.
+
+```bash
+python3 tools/autochamp/autochamp.py run tools/autochamp/arm64.toml \
+  /data/arm64/trace_vcpu0.champsim2.zst -o runs/arm64-01
+```
+
+Check the opcode and fragment counts in `summary.csv` before interpreting
+cycle differences. Generic execution also disables pair splitting by opcode.
+The runs use fixed instruction streams and illustrative timing parameters.
+
 ## Write an experiment plan
 
 The following plan compares two ROB sizes using a common machine description.
