@@ -1,0 +1,156 @@
+#include <catch.hpp>
+
+#include "channel.h"
+#include "defs.h"
+#include "numa_memory.h"
+#include "operable.h"
+#include "ramulator2_memory_backend.h"
+#include "ramulator2_test_driver.hpp"
+#include "runtime_config.h"
+
+namespace
+{
+using channel = champsim::channel;
+constexpr auto page = champsim::defs::page_size;
+
+channel::request_type packet(uint32_t cpu, uint64_t pa, access_type type = access_type::LOAD)
+{
+  channel::request_type p;
+  p.cpu = cpu;
+  p.address = champsim::address{pa};
+  p.type = type;
+  p.response_requested = type != access_type::WRITE;
+  return p;
+}
+
+struct nodes {
+  channel feed;
+  std::vector<std::shared_ptr<ramulator2_test::driver_state>> drivers;
+  std::unique_ptr<champsim::memory_backend> backend;
+
+  void start(const champsim::runtime_config& cfg, bool warm = false)
+  {
+    backend = champsim::make_numa_memory(cfg, feed, 1, [&](channel* input) {
+      auto& state = drivers.emplace_back(std::make_shared<ramulator2_test::driver_state>());
+      return champsim::make_ramulator2_memory_backend(std::make_unique<ramulator2_test::driver>(state, 64), {input});
+    });
+    auto& op = backend->clocked_component();
+    op.initialize();
+    op.warmup = warm;
+    op.begin_phase();
+  }
+
+  void tick(int count = 1)
+  {
+    for (int i = 0; i < count; ++i)
+      backend->clocked_component()._operate();
+  }
+};
+} // namespace
+
+TEST_CASE_METHOD(nodes, "Remote transit cannot hold up a faster local arrival", "[numa]")
+{
+  champsim::runtime_config cfg;
+  cfg.set("numa.memory_policy=interleave");
+  cfg.set("numa.extra_latency_ns=0,5;10,0");
+  start(cfg);
+  REQUIRE(backend->size().count() == (2 << 24));
+  REQUIRE(feed.add_rq(packet(0, page + 64)));
+  REQUIRE(feed.add_rq(packet(0, 2 * page + 64)));
+  drivers[0]->complete_on_tick = {0};
+  tick();
+  REQUIRE(feed.returned.size() == 1);
+  CHECK(feed.returned.front().address == champsim::address{2 * page + 64});
+  CHECK(std::get<1>(drivers[0]->accepted.at(0)) == page + 64);
+  CHECK(drivers[1]->accepted.empty());
+  tick(7);
+  REQUIRE(drivers[1]->accepted.empty());
+  drivers[1]->complete_on_tick = {0};
+  tick(); // 8 memory ticks of 625 ps
+  REQUIRE(feed.returned.size() == 2);
+  CHECK(feed.returned.back().address == champsim::address{page + 64});
+  CHECK(std::get<1>(drivers[1]->accepted.at(0)) == 64);
+  CHECK(std::get<2>(drivers[1]->accepted.at(0)) == 0);
+  backend->clocked_component().end_phase(0);
+  const auto stats = backend->statistics();
+  REQUIRE(stats.roi_numa);
+  CHECK(stats.roi_numa->paths[0][1].extra_latency_ps == 5000);
+  CHECK(stats.roi_numa->paths[0][0].extra_latency_ps == 0);
+  CHECK(stats.roi_ramulator2->completed_reads == 2);
+  backend->finalize();
+  for (const auto& d : drivers)
+    CHECK(d->finalizations == 1);
+}
+
+TEST_CASE_METHOD(nodes, "Remote reads serialize without blocking a write on the reverse link", "[numa]")
+{
+  champsim::runtime_config cfg;
+  cfg.set("numa.memory_policy=interleave");
+  cfg.set("numa.bandwidth_mbps=12800"); // 5 ns per 64 B, per direction
+  start(cfg);
+  REQUIRE(feed.add_rq(packet(0, page)));
+  REQUIRE(feed.add_rq(packet(0, 3 * page)));
+  REQUIRE(feed.add_wq(packet(0, 5 * page, access_type::WRITE)));
+  tick(8);
+  CHECK(drivers[0]->accepted.empty());
+  CHECK(drivers[1]->accepted.empty());
+  tick();
+  REQUIRE(drivers[1]->accepted.size() == 2);
+  CHECK(std::get<0>(drivers[1]->accepted.back()));
+  tick(8);
+  REQUIRE(drivers[1]->accepted.size() == 3);
+  const auto stats = *backend->statistics().sim_numa;
+  CHECK(stats.paths[0][1].serialization_ps == 15000);
+  CHECK(stats.paths[0][1].queue_delay_ps == 5000);
+}
+
+TEST_CASE_METHOD(nodes, "A full node retries without double counting, including a rejected write to the same block", "[numa]")
+{
+  champsim::runtime_config cfg;
+  cfg.set("numa.queue_size=1");
+  cfg.set("numa.memory_policy=fixed");
+  start(cfg);
+  drivers[0]->decisions = {false, true};
+  REQUIRE(feed.add_wq(packet(0, page, access_type::WRITE)));
+  tick();
+  REQUIRE(drivers[0]->accepted.empty());
+  REQUIRE(feed.add_rq(packet(0, page)));
+  tick();
+  REQUIRE(feed.RQ.size() == 1);
+  REQUIRE(drivers[0]->accepted.size() == 1);
+  CHECK(std::get<0>(drivers[0]->accepted.front()));
+  tick();
+  CHECK(feed.RQ.empty());
+  const auto stats = *backend->statistics().sim_numa;
+  CHECK(stats.paths[0][0].writes == 1);
+  CHECK(stats.paths[0][0].reads == 1);
+  CHECK(stats.queue_full_cycles == 1);
+}
+
+TEST_CASE_METHOD(nodes, "Warm placement survives the phase boundary without carrying its event counters", "[numa]")
+{
+  champsim::runtime_config cfg;
+  cfg.set("numa.remote_latency_ns=15");
+  cfg.set("numa.memory_policy=fixed");
+  cfg.set("numa.fixed_node=1");
+  start(cfg, true);
+  REQUIRE(feed.add_rq(packet(0, page)));
+  tick();
+  REQUIRE(feed.returned.size() == 1);
+  auto& op = backend->clocked_component();
+  op.end_phase(0);
+  op.warmup = false;
+  op.begin_phase();
+  REQUIRE(feed.add_rq(packet(0, 2 * page)));
+  REQUIRE(feed.add_pq(packet(0, 2 << 24, access_type::PREFETCH)));
+  tick();
+  REQUIRE(feed.returned.size() == 2);
+  tick(24);
+  REQUIRE(drivers[1]->accepted.size() == 1);
+  CHECK(std::get<1>(drivers[1]->accepted.front()) == page);
+  const auto stats = backend->statistics();
+  CHECK(stats.sim_ramulator2->out_of_range_prefetches == 1);
+  CHECK(stats.sim_numa->paths[1][1].reads == 0);
+  CHECK(stats.sim_numa->paths[0][1].reads == 1);
+  CHECK(stats.sim_numa->paths[0][1].extra_latency_ps == 15000);
+}

@@ -5,6 +5,9 @@
 #include <utility>
 #include <fmt/format.h>
 
+#include "defs.h"
+#include "numa_memory.h"
+#include "numa_topology.h"
 #include "ramulator2_driver.h"
 #include "ramulator2_memory_backend.h"
 #include "runtime_config.h"
@@ -31,9 +34,20 @@ std::unique_ptr<memory_backend> make_memory_backend(const runtime_config& cfg, s
     }
   }
 
-  if (model == "legacy") {
-    return make_legacy_memory_backend(cfg, std::move(upper_levels));
+  const auto make_node = [&](std::vector<channel*> inputs) {
+    if (model == "legacy")
+      return make_legacy_memory_backend(cfg, std::move(inputs));
+    return make_ramulator2_memory_backend(make_ramulator2_driver(cfg), std::move(inputs));
+  };
+  if (!cfg.value<bool>("numa.enabled", false)) {
+    // Enumerate all keys for --knobs and permit turning off an overlay
+    // with a last --set without building additional controllers.
+    auto single = make_node(std::move(upper_levels));
+    (void)numa_topology{cfg, defs::num_cpus, static_cast<uint64_t>(single->size().count())};
+    return single;
   }
-  return make_ramulator2_memory_backend(make_ramulator2_driver(cfg), std::move(upper_levels));
+  if (upper_levels.size() != 1 || !upper_levels.front())
+    throw std::runtime_error{"NUMA requires one shared LLC feeder"};
+  return make_numa_memory(cfg, *upper_levels.front(), defs::num_cpus, [&](channel* input) { return make_node({input}); });
 }
 } // namespace champsim

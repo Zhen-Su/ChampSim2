@@ -247,6 +247,14 @@ int main(int argc, char** argv) // NOLINT(bugprone-exception-escape)
       native_allowance.emplace(ticks, quantum);
     }
     if (!runtime_cfg.holds<int64_t>("sim.deadlock_cycle")) {
+      if (const auto delay = built_environment->memory_view().max_transport_delay(); delay.count() > 0) {
+        auto tick = champsim::chrono::picoseconds::max();
+        for (const champsim::operable& op : built_environment->operable_view())
+          tick = std::min(tick, op.clock_period);
+        if (tick.count() <= 0 || delay / tick >= std::numeric_limits<int>::max() - deadlock_default - 1)
+          throw std::runtime_error{"runtime config: invalid clock or NUMA delay exceeds the deadlock guard range"};
+        deadlock_default += static_cast<int>(delay / tick) + 1;
+      }
       for (const PageTableWalker& ptw : built_environment->ptw_view()) {
         if (const auto latency = ptw.fixed_translation_latency(); latency.has_value()) {
           // A pending translation timer is not progress. The default guard

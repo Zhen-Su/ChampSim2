@@ -27,6 +27,7 @@ public:
   virtual data::bytes size() const = 0;
   virtual memory_statistics statistics() const = 0;
   virtual std::string_view name() const = 0;
+  virtual chrono::picoseconds max_transport_delay() const { return {}; }
   virtual std::optional<ramulator2_config_record> config_record() const { return std::nullopt; }
   virtual void finalize() {}
 };

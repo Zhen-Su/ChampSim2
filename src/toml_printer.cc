@@ -322,7 +322,7 @@ std::vector<std::string> champsim::toml_printer::format(champsim::phase_stats& s
   // so it is written only on request; [meta].sim_stats records which, so its
   // absence is never ambiguous. Note this is NOT the plain printer's rule,
   // which keys the same decision on NUM_CPUS > 1.
-  const auto emit_section = [&lines, &root](std::string_view section, auto& cores, auto& caches, auto& channels, const auto& native) {
+  const auto emit_section = [&lines, &root](std::string_view section, auto& cores, auto& caches, auto& channels, const auto& native, const auto& numa) {
     for (std::size_t i = 0; i < std::size(cores); ++i) {
       append_block(lines, format(cores.at(i), fmt::format("{}.{}.core.cpu{}", root, section, i)));
     }
@@ -337,11 +337,14 @@ std::vector<std::string> champsim::toml_printer::format(champsim::phase_stats& s
         append_block(lines, format(channels.at(i), fmt::format("{}.{}.dram.channel{}", root, section, i)));
       }
     }
+    if (numa) {
+      append_block(lines, format(*numa, fmt::format("{}.{}.numa", root, section)));
+    }
   };
 
-  emit_section("roi", stats.roi_cpu_stats, stats.roi_cache_stats, stats.roi_dram_stats, stats.roi_ramulator2);
+  emit_section("roi", stats.roi_cpu_stats, stats.roi_cache_stats, stats.roi_dram_stats, stats.roi_ramulator2, stats.roi_numa);
   if (include_sim) {
-    emit_section("sim", stats.sim_cpu_stats, stats.sim_cache_stats, stats.sim_dram_stats, stats.sim_ramulator2);
+    emit_section("sim", stats.sim_cpu_stats, stats.sim_cache_stats, stats.sim_dram_stats, stats.sim_ramulator2, stats.sim_numa);
   }
 
   return lines;
@@ -399,6 +402,30 @@ std::string native_value(const champsim::native_scalar& value)
       value);
 }
 } // namespace
+
+std::vector<std::string> champsim::toml_printer::format(const numa_statistics& stats, std::string_view path)
+{
+  std::vector<std::string> lines;
+  const auto [local, remote] = champsim::stats::numa_request_counts(stats);
+  emit_table(
+      lines, path,
+      {{"local_requests", native_value(local)}, {"remote_requests", native_value(remote)}, {"queue_full_cycles", native_value(stats.queue_full_cycles)}});
+  for (std::size_t source = 0; source < stats.paths.size(); ++source) {
+    const auto& row = stats.paths[source];
+    for (std::size_t home = 0; home < row.size(); ++home) {
+      const auto& counters = row[home];
+      emit_table(lines, fmt::format("{}.node{}.to_node{}", path, source, home),
+                 {{"reads", native_value(counters.reads)},
+                  {"writes", native_value(counters.writes)},
+                  {"read_bytes", native_value(counters.read_bytes)},
+                  {"write_bytes", native_value(counters.write_bytes)},
+                  {"extra_latency_ps", native_value(counters.extra_latency_ps)},
+                  {"serialization_ps", native_value(counters.serialization_ps)},
+                  {"queue_delay_ps", native_value(counters.queue_delay_ps)}});
+    }
+  }
+  return lines;
+}
 
 std::vector<std::string> champsim::toml_printer::format(const ramulator2_statistics& stats, std::string_view path)
 {

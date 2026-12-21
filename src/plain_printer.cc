@@ -176,6 +176,12 @@ void champsim::plain_printer::print(champsim::phase_stats& stats)
 std::vector<std::string> champsim::plain_printer::format(champsim::phase_stats& stats)
 {
   std::vector<std::string> lines{};
+  const auto print_numa = [&lines](const numa_statistics& numa) {
+    const auto [local, remote] = champsim::stats::numa_request_counts(numa);
+    lines.emplace_back("");
+    lines.emplace_back("NUMA Statistics");
+    lines.push_back(fmt::format("Local requests: {} Remote requests: {} Queue full cycles: {}", local, remote, numa.queue_full_cycles));
+  };
   lines.push_back(fmt::format("=== {} ===", stats.name));
 
   int i = 0;
@@ -202,6 +208,9 @@ std::vector<std::string> champsim::plain_printer::format(champsim::phase_stats& 
       lines.emplace_back("Ramulator2 Statistics");
       auto sublines = toml_printer::format(*stats.sim_ramulator2, "ramulator2");
       std::move(sublines.begin(), sublines.end(), std::back_inserter(lines));
+    }
+    if (stats.sim_numa) {
+      print_numa(*stats.sim_numa);
     }
   }
 
@@ -232,6 +241,9 @@ std::vector<std::string> champsim::plain_printer::format(champsim::phase_stats& 
       lines.emplace_back("");
       std::move(std::begin(sublines), std::end(sublines), std::back_inserter(lines));
     }
+  }
+  if (stats.roi_numa) {
+    print_numa(*stats.roi_numa);
   }
 
   return lines;

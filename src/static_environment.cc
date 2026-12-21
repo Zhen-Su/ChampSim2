@@ -249,10 +249,10 @@ champsim::static_environment::static_environment(const runtime_config& cfg)
           made.push_back(queue(cfg, l1i, 64, 32, 64, block_bits, true));
           made.push_back(queue(cfg, l1d, 64, 8, 64, block_bits, true));
         }
-        // The shared LLC -> DRAM feeder, unbounded: the memory controller keeps
-        // its own queues.
-        made.push_back(channel{std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max(),
-                               champsim::data::bits{champsim::lg2(BLOCK_SIZE)}, false});
+        // Bound NUMA ingress so a saturated link can stall an LLC miss.
+        const auto depth =
+            cfg.value<bool>("numa.enabled", false) ? cfg.positive_value<std::size_t>("numa.queue_size", 64) : std::numeric_limits<std::size_t>::max();
+        made.push_back(channel{depth, depth, depth, champsim::data::bits{champsim::lg2(BLOCK_SIZE)}, false});
         return made;
       }()),
       memory(make_memory_backend(cfg, {&channels.at(llc_to_dram_chan(defs::num_cpus))})),
@@ -307,6 +307,7 @@ champsim::static_environment::static_environment(const runtime_config& cfg)
                           .prefetch_as_load(cfg.value<bool>("cache.llc.prefetch_as_load", false))
                           .virtual_prefetch(cfg.value<bool>("cache.llc.virtual_prefetch", false))
                           .perfect(cfg.value<bool>("cache.llc.perfect", false)));
+  caches.back().track_writeback_cpu = cfg.value<bool>("numa.enabled", false);
 
   for (std::size_t cpu = 0; cpu < defs::num_cpus; ++cpu) {
     const auto dtlb = cache_key(cpu, "DTLB");

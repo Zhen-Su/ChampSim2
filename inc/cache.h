@@ -108,6 +108,7 @@ public:
     bool publish_store = false;
     bool trace_pa_valid;
     bool pending_write;
+    uint32_t write_cpu; // A merged demand may have a different CPU from the writer.
 
     uint8_t asid[2] = {std::numeric_limits<uint8_t>::max(), std::numeric_limits<uint8_t>::max()};
 
@@ -181,6 +182,7 @@ public:
   bool prefetch_as_load;
   bool match_offset_bits;
   bool virtual_prefetch;
+  bool track_writeback_cpu = false;
   // Every lookup hits, including cold blocks. See cache_builder::perfect(bool).
   bool perfect;
   // The translations a TLB holds; null for every other cache. See

@@ -44,6 +44,19 @@ inline long long branch_total(const event_counter<branch_type>& counts)
     total += counts.value_or(type, 0);
   return total;
 }
+
+inline std::pair<uint64_t, uint64_t> numa_request_counts(const numa_statistics& stats)
+{
+  uint64_t local = 0, remote = 0;
+  for (std::size_t source = 0; source < stats.paths.size(); ++source) {
+    const auto& row = stats.paths[source];
+    for (std::size_t home = 0; home < row.size(); ++home) {
+      auto& requests = source == home ? local : remote;
+      requests += row[home].reads + row[home].writes;
+    }
+  }
+  return {local, remote};
+}
 } // namespace stats
 
 class plain_printer
@@ -131,6 +144,7 @@ public:
   static std::vector<std::string> format(CACHE::stats_type stats, std::string_view path);
   static std::vector<std::string> format(dram_stats stats, std::string_view path);
   static std::vector<std::string> format(const ramulator2_statistics& stats, std::string_view path);
+  static std::vector<std::string> format(const numa_statistics& stats, std::string_view path);
   static std::vector<std::string> format(phase_stats& stats, bool include_sim = false);
   // The effective configuration -- flat dotted keys with values already in
   // TOML syntax -- rendered as the nested [config] table tree.

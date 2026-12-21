@@ -126,26 +126,54 @@ void to_json(nlohmann::json& j, const ramulator2_statistics& stats)
   }
 }
 
-void to_json(nlohmann::json& j, const champsim::phase_stats stats)
+void to_json(nlohmann::json& j, const numa_statistics& stats)
 {
+  const auto [local, remote] = champsim::stats::numa_request_counts(stats);
+  j = {{"local_requests", local}, {"remote_requests", remote}, {"queue_full_cycles", stats.queue_full_cycles}};
+  for (std::size_t source = 0; source < stats.paths.size(); ++source) {
+    const auto& row = stats.paths[source];
+    auto& node = j[fmt::format("node{}", source)];
+    for (std::size_t home = 0; home < row.size(); ++home) {
+      const auto& counters = row[home];
+      node[fmt::format("to_node{}", home)] = {{"reads", counters.reads},
+                                              {"writes", counters.writes},
+                                              {"read_bytes", counters.read_bytes},
+                                              {"write_bytes", counters.write_bytes},
+                                              {"extra_latency_ps", counters.extra_latency_ps},
+                                              {"serialization_ps", counters.serialization_ps},
+                                              {"queue_delay_ps", counters.queue_delay_ps}};
+    }
+  }
+}
+
+void to_json(nlohmann::json& j, const champsim::phase_stats& stats)
+{
+  const auto add_memory = [](auto& section, const auto& channels, const auto& native, const auto& numa) {
+    if (native) {
+      section.emplace("ramulator2", *native);
+    } else {
+      auto& dram = section.emplace("DRAM", channels).first->second;
+      if (numa) {
+        for (std::size_t i = 0; i < channels.size(); ++i) {
+          dram.at(i)["name"] = channels[i].name;
+        }
+      }
+    }
+    if (numa) {
+      section.emplace("numa", *numa);
+    }
+  };
+
   std::map<std::string, nlohmann::json> roi_stats;
   roi_stats.emplace("cores", stats.roi_cpu_stats);
-  if (stats.roi_ramulator2) {
-    roi_stats.emplace("ramulator2", *stats.roi_ramulator2);
-  } else {
-    roi_stats.emplace("DRAM", stats.roi_dram_stats);
-  }
+  add_memory(roi_stats, stats.roi_dram_stats, stats.roi_ramulator2, stats.roi_numa);
   for (auto x : stats.roi_cache_stats) {
     roi_stats.emplace(x.name, x);
   }
 
   std::map<std::string, nlohmann::json> sim_stats;
   sim_stats.emplace("cores", stats.sim_cpu_stats);
-  if (stats.sim_ramulator2) {
-    sim_stats.emplace("ramulator2", *stats.sim_ramulator2);
-  } else {
-    sim_stats.emplace("DRAM", stats.sim_dram_stats);
-  }
+  add_memory(sim_stats, stats.sim_dram_stats, stats.sim_ramulator2, stats.sim_numa);
   for (auto x : stats.sim_cache_stats) {
     sim_stats.emplace(x.name, x);
   }

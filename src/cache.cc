@@ -41,7 +41,7 @@ CACHE::CACHE(CACHE&& other)
       cpu(other.cpu), NAME(std::move(other.NAME)), NUM_SET(other.NUM_SET), NUM_WAY(other.NUM_WAY), MSHR_SIZE(other.MSHR_SIZE), PQ_SIZE(other.PQ_SIZE),
       HIT_LATENCY(other.HIT_LATENCY), FILL_LATENCY(other.FILL_LATENCY), OFFSET_BITS(other.OFFSET_BITS), block(std::move(other.block)), MAX_TAG(other.MAX_TAG),
       MAX_FILL(other.MAX_FILL), prefetch_as_load(other.prefetch_as_load), match_offset_bits(other.match_offset_bits), virtual_prefetch(other.virtual_prefetch),
-      perfect(other.perfect), vmem(other.vmem), pref_activate_mask(std::move(other.pref_activate_mask)),
+      track_writeback_cpu(other.track_writeback_cpu), perfect(other.perfect), vmem(other.vmem), pref_activate_mask(std::move(other.pref_activate_mask)),
 
       sim_stats(std::move(other.sim_stats)), roi_stats(std::move(other.roi_stats)),
 
@@ -81,6 +81,7 @@ auto CACHE::operator=(CACHE&& other) -> CACHE&
   this->prefetch_as_load = other.prefetch_as_load;
   this->match_offset_bits = other.match_offset_bits;
   this->virtual_prefetch = other.virtual_prefetch;
+  this->track_writeback_cpu = other.track_writeback_cpu;
   this->perfect = other.perfect;
   this->vmem = other.vmem;
   this->pref_activate_mask = std::move(other.pref_activate_mask);
@@ -107,7 +108,7 @@ CACHE::tag_lookup_type::tag_lookup_type(const request_type& req, bool local_pref
 CACHE::fill_type::fill_type(const tag_lookup_type& req, champsim::chrono::clock::time_point _time_enqueued)
     : address(req.address), v_address(req.v_address), ip(req.ip), instr_id(req.instr_id), cpu(req.cpu), type(req.type),
       prefetch_from_this(req.prefetch_from_this), trace_pa_valid(req.trace_pa_valid), pending_write(req.type == access_type::WRITE),
-      asid{req.asid[0], req.asid[1]}, time_enqueued(_time_enqueued), instr_depend_on_me(req.instr_depend_on_me), to_return(req.to_return)
+      write_cpu(req.cpu), asid{req.asid[0], req.asid[1]}, time_enqueued(_time_enqueued), instr_depend_on_me(req.instr_depend_on_me), to_return(req.to_return)
 {
 }
 
@@ -125,6 +126,7 @@ CACHE::fill_type CACHE::fill_type::merge(fill_type predecessor, fill_type succes
   // A load merging after a store must not erase the pending write-through.
   retval.publish_store = predecessor.publish_store || successor.publish_store;
   retval.pending_write = predecessor.pending_write || successor.pending_write;
+  retval.write_cpu = successor.pending_write ? successor.write_cpu : predecessor.write_cpu;
 
   // set the time enqueued to the predecessor unless its a demand into prefetch, in which case we use the successor
   retval.time_enqueued =
@@ -288,7 +290,7 @@ bool CACHE::handle_fill(const fill_type& fill)
   if (way != set_end && way->valid && way->dirty) {
     request_type writeback_packet;
 
-    writeback_packet.cpu = fill.cpu;
+    writeback_packet.cpu = track_writeback_cpu ? way->cpu : fill.cpu;
     writeback_packet.address = way->address;
     writeback_packet.data = way->data;
     writeback_packet.instr_id = fill.instr_id;
@@ -331,6 +333,8 @@ bool CACHE::handle_fill(const fill_type& fill)
     }
 
     *way = fill_block(fill, metadata_thru);
+    if (track_writeback_cpu && way->dirty)
+      way->cpu = fill.write_cpu;
   }
 
   // COLLECT STATS
@@ -439,8 +443,11 @@ bool CACHE::try_hit(const tag_lookup_type& handle_pkt)
       ret->push_back(response);
     }
 
-    if (handle_pkt.type == access_type::WRITE)
+    if (handle_pkt.type == access_type::WRITE) {
       way->dirty = !is_shared_store(handle_pkt);
+      if (track_writeback_cpu && way->dirty)
+        way->cpu = handle_pkt.cpu;
+    }
 
     // update prefetch stats and reset prefetch bit
     if (useful_prefetch) {

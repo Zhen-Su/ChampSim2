@@ -178,6 +178,7 @@ TEST_CASE("A simultaneous read and writeback install one dirty line in either or
                 .hit_latency(1)
                 .fill_latency(8)};
   llc.initialize();
+  llc.track_writeback_cpu = true;
   llc.warmup = false;
   auto read = access_packet(0, access_type::LOAD, false);
   auto write = access_packet(1, access_type::WRITE, tagged_write);
@@ -204,4 +205,28 @@ TEST_CASE("A simultaneous read and writeback install one dirty line in either or
   CHECK(upper.returned.size() == 1);
   CHECK(std::count_if(llc.block.begin(), llc.block.end(), [](const auto& line) { return line.valid; }) == 1);
   CHECK(line_present(llc, true));
+  const auto dirty = std::find_if(llc.block.begin(), llc.block.end(), [](const auto& b) { return b.valid && b.dirty; });
+  REQUIRE(dirty != llc.block.end());
+  CHECK(dirty->cpu == 1);
+}
+
+TEST_CASE("A NUMA LLC attributes dirty eviction to the last writer, not the replacing core", "[numa][trace-sharing]")
+{
+  channel upper, memory;
+  CACHE llc{champsim::cache_builder{champsim::defaults::default_llc}.sets(1).ways(1).upper_levels({&upper}).lower_level(&memory).hit_latency(1).fill_latency(1)};
+  llc.initialize();
+  llc.track_writeback_cpu = true;
+  llc.warmup = false;
+  for (const auto cpu : {0u, 1u}) {
+    REQUIRE(upper.add_wq(access_packet(cpu, access_type::WRITE, false)));
+    for (int i = 0; i < 16; ++i)
+      llc._operate();
+    REQUIRE(memory.WQ.empty());
+  }
+  REQUIRE(upper.add_wq(access_packet(0, access_type::WRITE, false, champsim::address{0x8180})));
+  for (int i = 0; i < 16; ++i)
+    llc._operate();
+  REQUIRE(memory.WQ.size() == 1);
+  CHECK(memory.WQ.front().cpu == 1);
+  CHECK(memory.WQ.front().address == shared_pa);
 }

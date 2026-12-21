@@ -33,9 +33,23 @@ struct ramulator2_statistics {
   native_memory_statistics native;
 };
 
+// Indexed by requesting node and home node, including local traffic on
+// the diagonal. Counts refer to memory transactions after LLC merging.
+struct numa_path_stats {
+  uint64_t reads = 0, writes = 0;
+  uint64_t read_bytes = 0, write_bytes = 0;
+  uint64_t extra_latency_ps = 0, serialization_ps = 0, queue_delay_ps = 0;
+};
+
+struct numa_statistics {
+  std::vector<std::vector<numa_path_stats>> paths;
+  uint64_t queue_full_cycles = 0;
+};
+
 struct memory_statistics {
   std::vector<dram_stats> sim_dram, roi_dram;
   std::optional<ramulator2_statistics> sim_ramulator2{}, roi_ramulator2{};
+  std::optional<numa_statistics> sim_numa{}, roi_numa{};
 };
 } // namespace champsim
 

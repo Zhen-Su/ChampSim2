@@ -211,6 +211,8 @@ phase_stats do_phase(const phase_info& phase, environment& env, std::vector<trac
   stats.roi_dram_stats = std::move(memory_stats.roi_dram);
   stats.sim_ramulator2 = std::move(memory_stats.sim_ramulator2);
   stats.roi_ramulator2 = std::move(memory_stats.roi_ramulator2);
+  stats.sim_numa = std::move(memory_stats.sim_numa);
+  stats.roi_numa = std::move(memory_stats.roi_numa);
 
   return stats;
 }

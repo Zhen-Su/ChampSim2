@@ -46,6 +46,7 @@ struct phase_stats {
   std::vector<CACHE::stats_type> roi_cache_stats, sim_cache_stats;
   std::vector<dram_stats> roi_dram_stats, sim_dram_stats;
   std::optional<ramulator2_statistics> roi_ramulator2{}, sim_ramulator2{};
+  std::optional<numa_statistics> sim_numa{}, roi_numa{};
 };
 
 } // namespace champsim
