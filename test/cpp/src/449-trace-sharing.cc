@@ -138,3 +138,70 @@ TEST_CASE_METHOD(two_cores, "A blocked traced store drains a dirty peer once and
   CHECK(to_llc[1].sim_stats.WQ_TO_CACHE == 1);
   CHECK(line_present(llc, true));
 }
+
+TEST_CASE("A fallback load retains its VA and ASID when a traced alias requests the same physical line", "[trace-sharing]")
+{
+  const auto tagged_first = GENERATE(false, true);
+  channel core, lower;
+  CACHE l1d{champsim::cache_builder{champsim::defaults::default_l1d}.upper_levels({&core}).lower_level(&lower)};
+  l1d.initialize();
+  const auto tagged = access_packet(0, access_type::LOAD);
+  auto fallback = access_packet(0, access_type::LOAD, false);
+  fallback.v_address = champsim::address{0xf240};
+  fallback.asid[1] = 7;
+  REQUIRE(core.add_rq(tagged_first ? tagged : fallback));
+  REQUIRE(core.add_rq(tagged_first ? fallback : tagged));
+  for (int i = 0; i < 32; ++i)
+    l1d._operate();
+  REQUIRE(lower.RQ.size() == 1);
+  lower.returned.emplace_back(lower.RQ.front());
+  lower.RQ.pop_front();
+  for (int i = 0; i < 32; ++i)
+    l1d._operate();
+  CHECK(lower.RQ.empty());
+  REQUIRE(core.returned.size() == 2);
+  CHECK(std::any_of(core.returned.begin(), core.returned.end(), [&](const auto& pkt) {
+    return pkt.v_address == fallback.v_address && champsim::same_address_space(pkt, fallback);
+  }));
+}
+
+TEST_CASE("A simultaneous read and writeback install one dirty line in either order", "[trace-sharing]")
+{
+  const auto read_first = GENERATE(false, true);
+  const auto tagged_write = GENERATE(false, true);
+  channel upper, memory;
+  CACHE llc{champsim::cache_builder{champsim::defaults::default_llc}
+                .sets(1)
+                .ways(2)
+                .upper_levels({&upper})
+                .lower_level(&memory)
+                .hit_latency(1)
+                .fill_latency(8)};
+  llc.initialize();
+  llc.warmup = false;
+  auto read = access_packet(0, access_type::LOAD, false);
+  auto write = access_packet(1, access_type::WRITE, tagged_write);
+  if (read_first) {
+    REQUIRE(upper.add_rq(read));
+    for (int i = 0; i < 32; ++i)
+      llc._operate();
+    REQUIRE(memory.RQ.size() == 1);
+    REQUIRE(upper.add_wq(write));
+    for (int i = 0; i < 32; ++i)
+      llc._operate();
+    memory.returned.emplace_back(memory.RQ.front());
+    memory.RQ.pop_front();
+  } else {
+    REQUIRE(upper.add_wq(write));
+    for (int i = 0; i < 32 && llc.inflight_fills.empty(); ++i)
+      llc._operate();
+    REQUIRE(llc.inflight_fills.size() == 1);
+    REQUIRE(upper.add_rq(read));
+  }
+  for (int i = 0; i < 32; ++i)
+    llc._operate();
+  CHECK(memory.RQ.empty());
+  CHECK(upper.returned.size() == 1);
+  CHECK(std::count_if(llc.block.begin(), llc.block.end(), [](const auto& line) { return line.valid; }) == 1);
+  CHECK(line_present(llc, true));
+}

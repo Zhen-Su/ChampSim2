@@ -106,6 +106,8 @@ public:
     bool prefetch_from_this;
     bool invalidated = false;
     bool publish_store = false;
+    bool trace_pa_valid;
+    bool pending_write;
 
     uint8_t asid[2] = {std::numeric_limits<uint8_t>::max(), std::numeric_limits<uint8_t>::max()};
 

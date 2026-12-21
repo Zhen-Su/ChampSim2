@@ -106,8 +106,8 @@ CACHE::tag_lookup_type::tag_lookup_type(const request_type& req, bool local_pref
 
 CACHE::fill_type::fill_type(const tag_lookup_type& req, champsim::chrono::clock::time_point _time_enqueued)
     : address(req.address), v_address(req.v_address), ip(req.ip), instr_id(req.instr_id), cpu(req.cpu), type(req.type),
-      prefetch_from_this(req.prefetch_from_this), asid{req.asid[0], req.asid[1]}, time_enqueued(_time_enqueued), instr_depend_on_me(req.instr_depend_on_me),
-      to_return(req.to_return)
+      prefetch_from_this(req.prefetch_from_this), trace_pa_valid(req.trace_pa_valid), pending_write(req.type == access_type::WRITE),
+      asid{req.asid[0], req.asid[1]}, time_enqueued(_time_enqueued), instr_depend_on_me(req.instr_depend_on_me), to_return(req.to_return)
 {
 }
 
@@ -124,6 +124,7 @@ CACHE::fill_type CACHE::fill_type::merge(fill_type predecessor, fill_type succes
   fill_type retval{(successor.type == access_type::PREFETCH) ? predecessor : successor};
   // A load merging after a store must not erase the pending write-through.
   retval.publish_store = predecessor.publish_store || successor.publish_store;
+  retval.pending_write = predecessor.pending_write || successor.pending_write;
 
   // set the time enqueued to the predecessor unless its a demand into prefetch, in which case we use the successor
   retval.time_enqueued =
@@ -152,7 +153,7 @@ auto CACHE::fill_block(fill_type fill, uint32_t metadata) -> BLOCK
   CACHE::BLOCK to_fill;
   to_fill.valid = true;
   to_fill.prefetch = fill.prefetch_from_this;
-  to_fill.dirty = (fill.type == access_type::WRITE && !fill.publish_store);
+  to_fill.dirty = fill.pending_write && !fill.publish_store;
   to_fill.address = fill.address;
   to_fill.v_address = fill.v_address;
   to_fill.data = fill.data_promise->data;
@@ -258,7 +259,7 @@ bool CACHE::handle_fill(const fill_type& fill)
     // was invalidated before the read-for-ownership response arrived.
     if (fill.publish_store && !publish_trace_store(fill.address, fill.cpu))
       return false;
-    if (!fill.publish_store && fill.type == access_type::WRITE &&
+    if (!fill.publish_store && fill.pending_write &&
         !lower_level->add_wq(trace_write_packet(fill.address, fill.cpu, !trace_peers.empty())))
       return false;
     for (auto* ret : fill.to_return)
@@ -270,11 +271,12 @@ bool CACHE::handle_fill(const fill_type& fill)
   auto [set_begin, set_end] = get_set_span(fill.address);
   auto way = std::find_if_not(set_begin, set_end, [](auto x) { return x.valid; });
   if (way == set_end) {
-    way = std::next(set_begin, impl_find_victim(fill.cpu, fill.instr_id, get_set_index(fill.address), &*set_begin, fill.ip, fill.address, fill.type));
+    const auto victim_type = fill.pending_write ? access_type::WRITE : fill.type;
+    way = std::next(set_begin, impl_find_victim(fill.cpu, fill.instr_id, get_set_index(fill.address), &*set_begin, fill.ip, fill.address, victim_type));
   }
   CHAMPSIM_ASSERT(set_begin <= way);
   CHAMPSIM_ASSERT(way <= set_end);
-  CHAMPSIM_ASSERT(way != set_end || fill.type != access_type::WRITE); // Writes may not bypass
+  CHAMPSIM_ASSERT(way != set_end || !fill.pending_write); // Writes may not bypass
   const auto way_idx = std::distance(set_begin, way);                 // cast protected by earlier assertion
 
   if constexpr (champsim::debug_print) {
@@ -501,6 +503,11 @@ bool CACHE::handle_miss(const tag_lookup_type& handle_pkt)
     // can issue: the lower level may coalesce two outstanding requests.
     if (fill_entry->invalidated)
       return false;
+    // A single merged response can name only one VA and ASID. A traced
+    // load waits on the PA while a fallback load needs its original VA.
+    // Drain the first miss and retry the other as a hit in that case.
+    if (fill_entry->trace_pa_valid != handle_pkt.trace_pa_valid)
+      return false;
     if (fill_entry->type == access_type::PREFETCH && handle_pkt.type != access_type::PREFETCH) {
       // Mark the prefetch as useful
       if (fill_entry->prefetch_from_this) {
@@ -512,6 +519,10 @@ bool CACHE::handle_miss(const tag_lookup_type& handle_pkt)
     sim_stats.miss_merge.increment(std::pair{to_allocate.type, to_allocate.cpu});
 
     *fill_entry = fill_type::merge(*fill_entry, to_allocate);
+  } else if (handle_pkt.type == access_type::WRITE && !match_offset_bits) {
+    // A writeback allocates directly only if there is no pending access to
+    // this line. Parallel read and write fills could install duplicate ways.
+    return handle_write(handle_pkt);
   } else {
     if (MSHR.size() == MSHR_SIZE) { // not enough MSHR resource
       return false;  // TODO should we allow prefetches anyway if they will not be filled to this level?
@@ -679,10 +690,7 @@ long CACHE::operate()
     // A blocked write-through is retried as a hit, never converted to a miss.
     if (pkt.trace_write_through || (is_shared_store(pkt) && (perfect || resident_line(pkt.address) != nullptr)))
       return false;
-    if (pkt.type == access_type::WRITE && !this->match_offset_bits) {
-      return this->handle_write(pkt); // Treat writes (that is, writebacks) like fills
-    }
-    return this->handle_miss(pkt); // Treat writes (that is, stores) like reads
+    return this->handle_miss(pkt);
   };
   champsim::bandwidth tag_check_bw{MAX_TAG};
   CHAMPSIM_ASSERT(tag_check_bw.amount_remaining() >= 0);
