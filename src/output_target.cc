@@ -23,6 +23,7 @@
 #include <system_error>
 #include <unistd.h>
 #include <fmt/core.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 
 #include "stats_printer.h"
@@ -33,6 +34,38 @@ namespace fs = std::filesystem;
 using file_status = struct stat;
 
 bool same_file(const file_status& lhs, const file_status& rhs) { return lhs.st_dev == rhs.st_dev && lhs.st_ino == rhs.st_ino; }
+
+// Keep an existing inode locked from before its final O_TRUNC through close.
+// A separate non-truncating open also covers writers using different hard links.
+struct writer_lock {
+  int fd = -1;
+  writer_lock() = default;
+  writer_lock(const writer_lock&) = delete;
+  writer_lock& operator=(const writer_lock&) = delete;
+  ~writer_lock()
+  {
+    if (fd >= 0)
+      ::close(fd);
+  }
+};
+
+int lock_file(int fd)
+{
+  while (::flock(fd, LOCK_EX) != 0) {
+    if (errno != EINTR)
+      return errno;
+  }
+  return 0;
+}
+
+// A writer or another run's startup probe can win the race immediately
+// after O_EXCL, before the creator acquires its lock.
+bool current_file(int fd, const fs::path& path, bool require_empty)
+{
+  file_status opened{}, named{};
+  return ::fstat(fd, &opened) == 0 && S_ISREG(opened.st_mode) && (!require_empty || opened.st_size == 0) && ::stat(path.c_str(), &named) == 0 &&
+         same_file(opened, named);
+}
 
 // `name` resolved as open() resolves it: one symbolic link at a time, a
 // relative link from the directory that holds it, and each directory
@@ -182,8 +215,15 @@ std::optional<plan_result> check(const std::string& name, const std::vector<std:
       if (created < 0) {
         return cannot_open();
       }
+      const int lock_error = lock_file(created);
+      const bool unchanged = current_file(created, reachable, true);
+      if (unchanged)
+        ::unlink(reachable.c_str());
       ::close(created);
-      ::unlink(reachable.c_str());
+      if (lock_error != 0)
+        return cannot_open();
+      if (!unchanged)
+        return std::nullopt;
     }
     return planned(write_mode::regular_file);
   }
@@ -314,22 +354,53 @@ write_result write(const std::string& name, const std::vector<std::string>& trac
     }
 
     const bool regular = destination.mode == write_mode::regular_file;
+    writer_lock held;
     int descriptor = -1;
     int open_error = ENOENT;
     if (destination.exists) {
       // Not O_CREAT on a file that exists: fs.protected_regular refuses that
       // for another user's file in a sticky directory, even one that may be
       // written.
-      descriptor = ::open(destination.path.c_str(), O_WRONLY | O_NOCTTY | O_CLOEXEC | (regular ? O_TRUNC : 0));
-      open_error = descriptor < 0 ? errno : 0;
+      if (regular) {
+        held.fd = ::open(destination.path.c_str(), O_WRONLY | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
+        open_error = held.fd < 0 ? errno : lock_file(held.fd);
+        if (open_error == 0) {
+          // The name, signature or trace aliasing may have changed while waiting.
+          const auto again = check(name, traces, false);
+          if (!again || !again->planned || again->planned->mode != write_mode::regular_file || again->planned->path != destination.path ||
+              !current_file(held.fd, destination.path, false)) {
+            if (attempt + 1 < max_checks)
+              continue;
+            return fail(fmt::format("ERROR: '{}' kept changing while it was checked. The run completed, but the TOML statistics were not written.", name));
+          }
+        }
+      }
+      if (!regular || open_error == 0) {
+        descriptor = ::open(destination.path.c_str(), O_WRONLY | O_NOCTTY | O_CLOEXEC | (regular ? O_TRUNC : 0));
+        open_error = descriptor < 0 ? errno : 0;
+      }
+      if (regular && open_error == ENOENT && attempt + 1 < max_checks)
+        continue;
     }
-    if (descriptor < 0 && regular && open_error == ENOENT) {
+    if (!destination.exists && regular) {
       // Nothing there, or removed during the run. Mode 0666, so that the umask
       // or the directory's default ACL decides, as for any new file.
       descriptor = ::open(destination.path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOCTTY | O_CLOEXEC, 0666);
       open_error = descriptor < 0 ? errno : 0;
       if (descriptor < 0 && open_error == EEXIST && attempt + 1 < max_checks) {
         continue;
+      }
+      if (descriptor >= 0) {
+        // The new descriptor itself holds the lock until write_all and close.
+        open_error = lock_file(descriptor);
+        if (open_error != 0 || !current_file(descriptor, destination.path, true)) {
+          ::close(descriptor);
+          if (open_error == 0 && attempt + 1 < max_checks)
+            continue;
+          descriptor = -1;
+          if (open_error == 0)
+            open_error = EAGAIN;
+        }
       }
     }
     if (descriptor < 0) {

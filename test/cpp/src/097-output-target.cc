@@ -1,8 +1,10 @@
 #include <algorithm>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
@@ -11,6 +13,7 @@
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <sys/file.h>
 #include <sys/resource.h>
 
 #include "output_target.h"
@@ -247,6 +250,33 @@ TEST_CASE("Existing --toml files are written in place")
     REQUIRE_FALSE(missing.planned.has_value());
     REQUIRE_THAT(missing.error, Catch::Matchers::ContainsSubstring("cannot open"));
   }
+}
+
+TEST_CASE("A --toml writer waits before truncation and rechecks the document after a concurrent writer")
+{
+  scratch_directory scratch;
+  const auto document = scratch.path / "run.toml";
+  const auto alias = scratch.path / "latest.toml";
+  put(document, old_document);
+  fs::create_hard_link(document, alias);
+
+  // Stand in for a writer that has the inode locked through a different name.
+  auto* held = std::fopen(document.c_str(), "r+");
+  REQUIRE(held != nullptr);
+  REQUIRE(::flock(::fileno(held), LOCK_EX) == 0);
+  auto pending = std::async(std::launch::async, [&] { return write_new_document(alias); });
+  const auto state = pending.wait_for(std::chrono::milliseconds{100});
+  const auto before = contents(document);
+  put(document, "notes\n");
+  std::fclose(held);
+
+  const auto result = pending.get();
+  REQUIRE(state == std::future_status::timeout);
+  REQUIRE(before == old_document);
+  REQUIRE_FALSE(result.written);
+  REQUIRE(std::size(result.messages) == 1);
+  CHECK_THAT(result.messages.front(), Catch::Matchers::ContainsSubstring("not a ChampSim statistics document"));
+  REQUIRE(contents(alias) == "notes\n");
 }
 
 TEST_CASE("A --toml target is checked again after the run")
