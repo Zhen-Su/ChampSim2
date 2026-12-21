@@ -14,6 +14,7 @@ struct return_stack {
   static constexpr std::size_t num_call_size_trackers = 1024;
 
   std::deque<champsim::address> stack;
+  bool fixed_4byte_calls = false;
 
   /*
    * The following structure identifies the size of call instructions so we can

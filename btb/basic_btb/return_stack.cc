@@ -7,6 +7,8 @@ std::pair<champsim::address, bool> return_stack::prediction()
 
   // peek at the top of the RAS and adjust for the size of the call instr
   auto target = stack.back();
+  if (fixed_4byte_calls)
+    return {target + 4, true};
   auto size = call_size_trackers[target.slice_lower<champsim::data::bits{champsim::msl::lg2(num_call_size_trackers)}>().to<std::size_t>()];
 
   return {target + size, true};
@@ -25,6 +27,10 @@ void return_stack::calibrate_call_size(champsim::address branch_target)
     // recalibrate call-return offset if our return prediction got us close, but not exact
     auto call_ip = stack.back();
     stack.pop_back();
+    // A64 calls always link to PC + 4. Context switches and non-local
+    // returns can break pairing, but never change the instruction width.
+    if (fixed_4byte_calls)
+      return;
 
     static int num_times_returned_backwards = 0;
     if (call_ip > branch_target && num_times_returned_backwards < 10) {

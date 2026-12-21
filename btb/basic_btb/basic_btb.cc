@@ -58,4 +58,5 @@ void basic_btb::configure(const champsim::runtime_config& cfg, std::string_view 
   const auto sets = cfg.positive_value<std::size_t>(std::string{prefix} + ".sets", direct_predictor::sets);
   const auto ways = cfg.positive_value<std::size_t>(std::string{prefix} + ".ways", direct_predictor::ways);
   direct.resize(sets, ways);
+  ras.fixed_4byte_calls = cfg.value<bool>(std::string{prefix} + ".fixed_4byte_calls", false);
 }
