@@ -51,6 +51,13 @@ constexpr unsigned char TRACE_FEATURE_EXPLICIT_BRANCH_TYPE = 0x01;
 constexpr unsigned char TRACE_FEATURE_FLAGS_REGISTER = 0x02;
 constexpr unsigned char TRACE_FEATURE_AARCH64 = 0x04;
 constexpr unsigned char TRACE_FEATURE_EXTENDED_REGISTERS = 0x08;
+constexpr unsigned char TRACE_FEATURE_AARCH64_METADATA = 0x10;
+constexpr unsigned char TRACE_FEATURE_ASID = 0x20;
+constexpr unsigned char TRACE_FEATURE_EXTRA_MEMORY = 0x40;
+
+// Only tagged A64 records use the 48 bytes following the first 16-byte
+// QEMU value. Other producers can still store a full 64-byte value here.
+constexpr std::size_t TRACE_AARCH64_METADATA_OFFSET = 16;
 
 // Detects a record type that carries reserved[] at all -- i.e. v2, but tested by
 // the field itself rather than by record version, so it stays correct if another

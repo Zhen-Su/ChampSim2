@@ -125,10 +125,32 @@ tracer/qemu/converter/raw2champsim "$out/trace_vcpu0.raw.zst"
 bin/champsim --trace-version 2 -w 1000 -i 10000 -- "$out/trace_vcpu0.champsim2.zst"
 ```
 
-`raw2champsim [-v] [-n COUNT] input.raw.zst [output.champsim2.zst]`
+`raw2champsim [-v] [-n COUNT] [--asid-map PATH] input.raw.zst [output.champsim2.zst]`
 also accepts uncompressed `.raw` files. Use `-n` for a prefix or `-v` for
 more frequent progress. A successful conversion replaces an existing
 regular output file. Failed conversions leave that file intact.
+
+### Optional address-space IDs
+
+Use `--asid-map` when you know the guest address-space switches for the
+captured vCPU. Supply two decimal integers per line, the zero-based raw
+instruction index in this file and the ASID (0–65535). Start at index 0
+and use strictly increasing indices. Blank lines and `#` comments are
+allowed. Each ID applies up to the next change or the end of the file.
+For example, the following map assigns ASID 7 to the first 1,000 instructions
+and ASID 300 to the rest.
+
+```bash
+printf '0 7\n1000 300\n' > "$out/asids.txt"
+tracer/qemu/converter/raw2champsim --asid-map "$out/asids.txt" \
+  "$out/trace_vcpu0.raw.zst" "$out/tagged.champsim2.zst"
+```
+
+Without a map the converter leaves the ASID feature unset. An explicit
+ASID of zero is valid. Each rotated file starts at index 0. The converter
+validates the whole map even when converting only a prefix with `-n`.
+
+### Rotated traces
 
 With rotation enabled, use the per-vCPU manifest to identify completed
 files such as `trace_vcpu0_c00000.raw.zst`. Convert each chunk separately.
@@ -140,8 +162,9 @@ failures** and **Mem op overflows** before using a trace for experiments.
 ### Updating older AArch64 traces
 
 Rebuild the converter and the simulator. Convert the original `.raw.zst`
-again to recover missing base-register writebacks. No new capture is
-needed. Use a separate filename to keep the old conversion for comparison.
+again to recover register dependencies, opcode and memory metadata. No
+new capture is needed. Use a separate filename to keep the old conversion
+for comparison.
 
 ```bash
 make -C tracer/qemu converter
@@ -156,12 +179,44 @@ reads SP waits for the load to complete. The model still completes these
 writes together as one instruction. **Extended registers** counts instructions
 that needed additional slots.
 
-The two new bits in `reserved[1]` are independent.
+The decoder also corrects Capstone operand directions for flag-setting
+arithmetic and bitfield aliases. For example, `CMP X4, X10` reads both
+registers and writes only NZCV. `ADDS W2, W2, #1` writes both W2 and NZCV.
+`SXTW X6, W2` and `LSR X5, X4, #32` have a single input, while `BFI`
+reads the previous destination to preserve the other bits.
+
+### AArch64 extensions in v2
+
+The converter sets these feature bits in `reserved[1]` as applicable.
 
 | Bit | Meaning |
 | --- | --- |
 | `0x04` | AArch64. Keep explicit SP writes through scheduling, including arithmetic and pre/post-indexed memory operations. |
 | `0x08` | Append up to three destinations in `reserved[3..5]` and two sources in `reserved[6..7]`. Zero denotes an unused slot. |
+| `0x10` | A64 opcode and memory masks in bytes 144–191. |
+| `0x20` | A 16-bit ASID is present in the metadata. |
+| `0x40` | The metadata contains one or two additional memory accesses. |
+
+The QEMU plugin captures at most 16 bytes per value. With bit `0x10` set,
+the remaining 48 bytes of `source_memory_value[0]` carry metadata even for
+instructions without a load. The simulator excludes these bytes when
+copying memory values. All offsets below are zero-based within the 512-byte
+record. Integers are little-endian.
+
+| Bytes | Contents |
+| --- | --- |
+| 144–147 | Original four instruction bytes, including on decode failure. |
+| 148–149 | RAM physical address valid masks, first reads then writes. |
+| 150–151 | MMIO masks, first reads then writes. |
+| 152–153 | Captured value valid masks, first reads then writes. |
+| 154–155 | Optional ASID. |
+| 156–173, 174–191 | Extra memory accesses in callback order. Each contains VA (8 bytes), PA (8), width (1) and flags (1). Flag bits `0x01`, `0x02`, `0x04` mean write, valid RAM PA and MMIO. Unused slots are zero. |
+
+Each mask bit corresponds to the original slot in that direction. These
+bits distinguish valid zero addresses and values from missing data.
+MMIO accesses keep the guest virtual address and have a zero PA with
+the MMIO bit set. For tagged records, a nonzero width marks an occupied
+slot even if its virtual address is zero.
 
 Untagged records keep the previous stack-pointer folding behavior. Tracer
 ID 4 alone does not identify the guest ISA. Older simulators can read the
@@ -178,8 +233,11 @@ record layout but ignore the new bits and dependencies.
   distinct source and five destination registers. If a decoded register
   list exceeds these limits, conversion stops and reports the PC.
   Scalar FP and vector register operations share the SIMD class.
-- Memory slots still hold up to four reads and two writes. The converter
-  counts and drops excess memory operands even when all register operands fit.
+- Base slots hold up to four reads and two writes. Two additional slots
+  are shared between reads and writes and carry addresses and widths only.
+  **Extra memory ops** counts accesses saved in these slots. The converter
+  warns and increments **Mem op overflows** for any further accesses it drops.
+  The raw plugin itself records at most seven accesses per instruction.
 - The plugin captures guest virtual addresses, available guest physical
   addresses and values up to 16 bytes. Invalid and MMIO physical addresses
   map to zero. Privilege is estimated from the PC, so bare-metal results

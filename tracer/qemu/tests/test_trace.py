@@ -11,8 +11,9 @@ HEADER = pack("<4sII4B", b"CSTF", 3, 0, 1, 3, 16, 0)  # AArch64, PA and values
 
 
 def insn(pc, opcode, mem=b"", kernel=False):
-    bits = (4 << 5) | (bool(mem) << 9) | (kernel << 4)
-    return pack("<IQI", bits, pc, opcode) + mem
+    ops = mem if isinstance(mem, list) else [mem] if mem else []
+    bits = (4 << 5) | (len(ops) << 9) | (kernel << 4)
+    return pack("<IQI", bits, pc, opcode) + b"".join(ops)
 
 
 VALUE = 0x8877665544332211
@@ -56,11 +57,68 @@ class Conversion(unittest.TestCase):
             for i, (op, mem, dest, source, extra_dst, extra_src) in enumerate(cases):
                 with self.subTest(opcode=hex(op)):
                     rec = data[i * 512:(i + 1) * 512]
-                    features = 0x0F if extra_dst or extra_src else 0x07
+                    features = 0x1F if extra_dst or extra_src else 0x17
                     self.assertEqual(rec[10:16], pack("2s4s", bytes(dest), bytes(source)))
                     self.assertEqual(rec[120:128], pack("BBB3s2s", 7, features, 4, bytes(extra_dst), bytes(extra_src)))
+                    self.assertEqual(rec[144:148], pack("<I", op))
                     offset = 128 if mem == LOAD else 384
                     self.assertEqual(rec[offset:offset + 8], pack("<Q", VALUE))
+
+    def test_memory_metadata(self):
+        value = bytes(range(16))
+        zero = pack("<QQBB", 0, 0, 16, 6) + value  # VA and PA zero are both valid
+        invalid = pack("<QQBB", 0x2000, 0xDEAD, 8, 0)
+        mmio = pack("<QQBB", 0x3000, 0xBEEF, 4, 12)
+        op = 0x4CDF2080
+        raw = (HEADER + insn(0x1000, op, [zero, invalid, mmio, LOAD, zero, mmio])
+               + insn(0x1004, 0x4C852080, [STORE, STORE, STORE, STORE, STORE])
+               + insn(0x1008, 0xD503201F))  # NOP
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "in.raw", Path(tmp) / "out.zst"
+            src.write_bytes(raw)
+            result = subprocess.run([CONVERT, src, dst], check=True, capture_output=True)
+            self.assertRegex(result.stdout, rb"Extra memory ops:\s+4\b")
+            self.assertRegex(result.stdout, rb"Mem op overflows:\s+1\b")
+            self.assertIn(b"WARNING", result.stderr)
+            blob = subprocess.check_output(["zstd", "-dc", dst])
+            read, write, nop = blob[:512], blob[512:1024], blob[1024:]
+            self.assertEqual(read[121], 0x5F)
+            self.assertEqual(read[80:112], pack("<4Q", 0, 0, 0, 0x3000))
+            self.assertEqual(read[112:116], bytes([16, 8, 4, 8]))
+            self.assertEqual(read[128:144], value)
+            self.assertEqual(read[144:156], pack("<I6BH", op, 9, 0, 4, 0, 9, 0, 0))
+            self.assertEqual(read[156:192], pack("<QQBBQQBB", 0, 0, 16, 2, 0x3000, 0, 4, 4))
+            self.assertEqual(write[121], 0x5F)
+            self.assertEqual(write[148:154], bytes([0, 0, 0, 3, 0, 3]))
+            self.assertEqual(write[156:192], pack("<QQBB", 0x4000, 0, 8, 5) * 2)
+            self.assertEqual(nop[121], 0x17)
+            self.assertEqual(nop[144:192], pack("<I44x", 0xD503201F))
+
+    def test_asid_map(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "in.raw", Path(tmp) / "out.zst"
+            mapping = Path(tmp) / "input ASIDs.txt"
+            src.write_bytes(RAW)
+            command = [CONVERT, "--asid-map", mapping, src, dst]
+            mapping.write_bytes(b"# raw index and ASID\n\n0 0\n  1\t4660 # next\r\n3 65535")
+            subprocess.run(command, check=True, capture_output=True)
+            data = subprocess.check_output(["zstd", "-dc", dst])
+            for i, asid in enumerate([0, 4660, 4660, 65535, 65535]):
+                rec = data[i * 512:(i + 1) * 512]
+                self.assertEqual(rec[121], 0x37)
+                self.assertEqual(rec[154:156], pack("<H", asid))
+            original = mapping.read_bytes()
+            same = subprocess.run([*command[:-1], mapping], capture_output=True)
+            self.assertNotEqual(same.returncode, 0)
+            self.assertEqual(mapping.read_bytes(), original)
+            for content in (b"#empty", b"1 1", b"0 -1", b"0 65536", b"0 4 5",
+                            b"0 1\n0 2", b"0 1\n4 2\n3 3", b"0 1\x00bad"):
+                with self.subTest(content=content):
+                    dst.write_bytes(b"keep")
+                    mapping.write_bytes(content)
+                    result = subprocess.run([CONVERT, "-n", "1", *command[1:]], capture_output=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(dst.read_bytes(), b"keep")
 
     def test_branch_at_cutoff(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -79,6 +137,7 @@ class Conversion(unittest.TestCase):
     def test_invalid_input_preserves_output(self):
         compressed = subprocess.check_output(["zstd", "-qc"], input=RAW)
         cases = {"wrong arch": RAW[:12] + b"\x00" + RAW[13:],
+                 "value cap above QEMU limit": RAW[:14] + b"\x20" + RAW[15:],
                  "legacy": RAW[:4] + pack("<I", 2) + RAW[8:],
                  "inconsistent vcpu": RAW[:16] + b"\x81" + RAW[17:],
                  "wrong instruction size": HEADER + pack("<IQH", 2 << 5, 0x1000, 0),

@@ -7,11 +7,12 @@
  * Build: make (requires Capstone and libzstd)
  *
  * Usage:
- *   ./raw2champsim [-v] [-n COUNT] <input.raw.zst> [output.champsim2.zst]
+ *   ./raw2champsim [-v] [-n COUNT] [--asid-map PATH] <input.raw.zst> [output.champsim2.zst]
  *
  *   -v         Verbose: detailed progress every 1M instructions
  *              (default heartbeat is every 10M instructions)
  *   -n COUNT   Convert only the first COUNT instructions
+ *   --asid-map PATH  Map zero-based raw instruction indices to 16-bit ASIDs
  *
  * If output is not specified, it is derived from input by replacing
  * .raw.zst with .champsim2.zst
@@ -65,6 +66,25 @@
 #define TRACE_FEATURE_FLAGS_REGISTER       0x02
 #define TRACE_FEATURE_AARCH64              0x04
 #define TRACE_FEATURE_EXTENDED_REGISTERS   0x08
+#define TRACE_FEATURE_AARCH64_METADATA     0x10
+#define TRACE_FEATURE_ASID                 0x20
+#define TRACE_FEATURE_EXTRA_MEMORY         0x40
+
+/* QEMU captures values up to 16 bytes. The remainder of source value 0
+ * carries the following little-endian fields when the metadata bit is set.
+ * In each pair of masks the read mask comes first, followed by the write
+ * mask. Bit i refers to base slot i in the corresponding direction. */
+#define TRACE_AARCH64_METADATA_OFFSET 16
+enum {
+  META_OPCODE = 0,
+  META_PA_VALID = 4,
+  META_MMIO = 6,
+  META_VALUE_VALID = 8,
+  META_ASID = 10,
+  META_EXTRA_MEMORY = 12,
+  EXTRA_MEMORY_SIZE = 18,
+  EXTRA_MEMORY_SLOTS = 2,
+};
 
 /* Tracer identity. 2 and 3 are the champsim-infra pintools (v2 and v3); 4 is
  * this QEMU-raw converter, so a trace on disk names the tool that made it. */
@@ -121,6 +141,8 @@ _Static_assert(sizeof(input_instr_v2) == 512, "input_instr_v2 must be 512 bytes"
 _Static_assert(offsetof(input_instr_v2, destination_memory_pa) == 64, "unexpected PA offset");
 _Static_assert(offsetof(input_instr_v2, reserved) == 120, "unexpected branch metadata offset");
 _Static_assert(offsetof(input_instr_v2, source_memory_value) == 128, "unexpected values offset");
+_Static_assert(TRACE_AARCH64_METADATA_OFFSET + META_EXTRA_MEMORY + EXTRA_MEMORY_SIZE * EXTRA_MEMORY_SLOTS == MAX_MEM_VALUE_SIZE,
+               "A64 metadata must fit exactly in the first source value slot");
 _Static_assert(TRACE_RESERVED_EXTRA_DESTINATIONS + MAX_DECODED_DESTINATIONS - NUM_INSTR_DESTINATIONS <= TRACE_RESERVED_EXTRA_SOURCES,
                "extra destination registers overlap extra sources");
 _Static_assert(TRACE_RESERVED_EXTRA_SOURCES + MAX_DECODED_SOURCES - NUM_INSTR_SOURCES <= sizeof(((input_instr_v2 *)0)->reserved),
@@ -406,11 +428,63 @@ typedef struct {
   uint64_t mem_insns;
   uint64_t decode_failures;
   uint64_t extended_registers;
-  uint64_t mem_overflow;  /* memory operands beyond the per-direction slot limits */
+  uint64_t extra_mem_ops;
+  uint64_t mem_overflow;  /* memory operands beyond base and extension slots */
   uint64_t type_int;
   uint64_t type_fp;
   uint64_t type_simd;
 } ConvertStats;
+
+/* Stream change points so a large map does not need to fit in RAM. */
+typedef struct {
+  FILE *fp;
+  uint64_t index;
+  uint16_t id;
+  size_t line_no;
+  bool pending;
+} AsidMap;
+
+static bool next_asid(AsidMap *map)
+{
+  char *line = NULL;
+  size_t capacity = 0;
+  ssize_t len;
+  while ((len = getline(&line, &capacity, map->fp)) >= 0) {
+    map->line_no++;
+    if (memchr(line, '\0', (size_t)len)) goto invalid;
+    char *p = line + strspn(line, " \t\r\n");
+    if (!*p || *p == '#') continue;
+    if (*p < '0' || *p > '9') goto invalid;
+    char *end;
+    errno = 0;
+    uint64_t index = strtoull(p, &end, 10);
+    if (errno || (*end != ' ' && *end != '\t') ||
+        (map->pending ? index <= map->index : index != 0)) goto invalid;
+    p = end + strspn(end, " \t");
+    if (*p < '0' || *p > '9') goto invalid;
+    unsigned long id = strtoul(p, &end, 10);
+    p = end + strspn(end, " \t\r\n");
+    if (errno || id > UINT16_MAX || (*p && *p != '#')) goto invalid;
+    map->index = index;
+    map->id = (uint16_t)id;
+    map->pending = true;
+    free(line);
+    return true;
+  }
+  free(line);
+  if (!feof(map->fp) || ferror(map->fp) || !map->pending) {
+    fprintf(stderr, "ERROR: unreadable or empty ASID map\n");
+    return false;
+  }
+  map->pending = false;
+  return true;
+
+invalid:
+  fprintf(stderr, "ERROR: invalid ASID map line %zu (expected increasing indices from 0 and a 16-bit decimal ASID)\n",
+          map->line_no);
+  free(line);
+  return false;
+}
 
 /* ================================================================
  * Main conversion logic
@@ -420,11 +494,17 @@ int main(int argc, char **argv)
 {
   bool     verbose   = false;
   uint64_t max_insns = 0;
+  const char *asid_path = NULL;
+  static const struct option options[] = {
+    {"asid-map", required_argument, NULL, 'a'},
+    {NULL, 0, NULL, 0},
+  };
 
   int opt;
-  while ((opt = getopt(argc, argv, "vn:")) != -1) {
+  while ((opt = getopt_long(argc, argv, "vn:", options, NULL)) != -1) {
     switch (opt) {
     case 'v': verbose = true; break;
+    case 'a': asid_path = optarg; break;
     case 'n': {
       char *end;
       errno = 0;
@@ -436,14 +516,14 @@ int main(int argc, char **argv)
       break;
     }
     default:
-      fprintf(stderr, "Usage: %s [-v] [-n COUNT] <input.raw.zst> [output.champsim2.zst]\n",
+      fprintf(stderr, "Usage: %s [-v] [-n COUNT] [--asid-map PATH] <input.raw.zst> [output.champsim2.zst]\n",
               argv[0]);
       return 1;
     }
   }
 
   if (optind >= argc || argc - optind > 2) {
-    fprintf(stderr, "Usage: %s [-v] [-n COUNT] <input.raw.zst> [output.champsim2.zst]\n",
+    fprintf(stderr, "Usage: %s [-v] [-n COUNT] [--asid-map PATH] <input.raw.zst> [output.champsim2.zst]\n",
             argv[0]);
     return 1;
   }
@@ -510,7 +590,7 @@ int main(int argc, char **argv)
   bool file_has_vals = (hdr_tail[1] & 0x2) != 0;
   uint8_t value_cap = hdr_tail[2];
   if (vcpu_id > 15 || (hdr_tail[1] & ~0x3) || hdr_tail[3] ||
-      file_has_vals != (value_cap != 0) || value_cap > MAX_MEM_VALUE_SIZE) {
+      file_has_vals != (value_cap != 0) || value_cap > TRACE_AARCH64_METADATA_OFFSET) {
     fprintf(stderr, "ERROR: invalid raw v3 header (vCPU, flags or value_cap)\n");
     reader_close(reader);
     return 1;
@@ -549,6 +629,26 @@ int main(int argc, char **argv)
 
   ConvertStats stats = {0};
   int          exit_status = 0; /* set to 1 on any truncated/corrupt record */
+  AsidMap asids = {0};
+  uint16_t active_asid = 0;
+  if (asid_path) {
+    asids.fp = fopen(asid_path, "r");
+    if (!asids.fp) {
+      perror(asid_path);
+      exit_status = 1;
+      goto done;
+    }
+    if (lstat(output_file, &dst) == 0 &&
+        (fstat(fileno(asids.fp), &src) || (src.st_dev == dst.st_dev && src.st_ino == dst.st_ino))) {
+      fprintf(stderr, "ERROR: output must be distinct from the ASID map\n");
+      exit_status = 1;
+      goto done;
+    }
+    if (!next_asid(&asids)) {
+      exit_status = 1;
+      goto done;
+    }
+  }
 
   /* Unconditional jumps, calls and returns are taken even when the target
    * happens to equal the next sequential address. */
@@ -641,8 +741,7 @@ int main(int argc, char **argv)
       bool     has_value;
       bool     pa_valid;
       bool     pa_is_io;
-      uint8_t  value[MAX_MEM_VALUE_SIZE];
-      uint8_t  value_len;
+      uint8_t  value[TRACE_AARCH64_METADATA_OFFSET];
     } RawMemOp;
 
     RawMemOp mem_ops[MAX_MEM_OPS];
@@ -668,7 +767,6 @@ int main(int argc, char **argv)
       mem_ops[m].has_value = (mem_ops[m].flags & 0x2) != 0;
       mem_ops[m].pa_valid  = (mem_ops[m].flags & 0x4) != 0;
       mem_ops[m].pa_is_io  = (mem_ops[m].flags & 0x8) != 0;
-      mem_ops[m].value_len = 0;
 
       uint8_t width = mem_ops[m].size;
       if (!width || width > MAX_MEM_VALUE_SIZE || (width & (width - 1)) ||
@@ -688,7 +786,6 @@ int main(int argc, char **argv)
           exit_status = 1;
           goto done;
         }
-        mem_ops[m].value_len = width;
       }
     }
 
@@ -699,7 +796,22 @@ int main(int argc, char **argv)
     rec.ip        = ip;
     rec.privilege = priv;
     rec.reserved[TRACE_RESERVED_FEATURES] =
-        TRACE_FEATURE_EXPLICIT_BRANCH_TYPE | TRACE_FEATURE_FLAGS_REGISTER | TRACE_FEATURE_AARCH64;
+        TRACE_FEATURE_EXPLICIT_BRANCH_TYPE | TRACE_FEATURE_FLAGS_REGISTER |
+        TRACE_FEATURE_AARCH64 | TRACE_FEATURE_AARCH64_METADATA;
+    uint8_t *meta = rec.source_memory_value[0] + TRACE_AARCH64_METADATA_OFFSET;
+    memcpy(meta + META_OPCODE, insn_bytes, A64_INSN_SIZE);
+    if (asids.fp) {
+      if (asids.pending && stats.total_insns == asids.index) {
+        active_asid = asids.id;
+        if (!next_asid(&asids)) {
+          exit_status = 1;
+          goto done;
+        }
+      }
+      rec.reserved[TRACE_RESERVED_FEATURES] |= TRACE_FEATURE_ASID;
+      meta[META_ASID] = (uint8_t)active_asid;
+      meta[META_ASID + 1] = (uint8_t)(active_asid >> 8);
+    }
 
     decoded_regs_t d = decode_aarch64(insn_bytes, isz);
     if (d.reg_overflow) {
@@ -747,48 +859,46 @@ int main(int argc, char **argv)
     rec.reserved[TRACE_RESERVED_TRACER_ID] = TRACER_ID_QEMU_RAW2CHAMPSIM;
 
     /* Map memory operations to source/destination slots */
-    int src_mem_idx = 0;
-    int dst_mem_idx = 0;
-
+    unsigned reads = 0, writes = 0, extras = 0;
     for (int m = 0; m < nmem; m++) {
-      if (mem_ops[m].is_write) {
-        if (dst_mem_idx < NUM_INSTR_DESTINATIONS) {
-          rec.destination_memory[dst_mem_idx]      = mem_ops[m].addr;
-          rec.destination_memory_size[dst_mem_idx]  = mem_ops[m].size;
-          if (mem_ops[m].pa_valid && !mem_ops[m].pa_is_io) {
-            rec.destination_memory_pa[dst_mem_idx] = mem_ops[m].paddr;
-          }
-          if (mem_ops[m].has_value && mem_ops[m].value_len > 0) {
-            uint8_t copy_len = mem_ops[m].value_len;
-            if (copy_len > MAX_MEM_VALUE_SIZE) copy_len = MAX_MEM_VALUE_SIZE;
-            memcpy(rec.destination_memory_value[dst_mem_idx],
-                   mem_ops[m].value, copy_len);
-          }
-          dst_mem_idx++;
-        } else {
+      const RawMemOp *op = &mem_ops[m];
+      const bool write = op->is_write;
+      const bool valid = op->pa_valid && !op->pa_is_io;
+      const uint64_t pa = valid ? op->paddr : 0;
+      const unsigned slot = write ? writes++ : reads++;
+      if (slot >= (write ? NUM_INSTR_DESTINATIONS : NUM_INSTR_SOURCES)) {
+        if (extras == EXTRA_MEMORY_SLOTS) {
           stats.mem_overflow++;
+          continue;
         }
+        /* Preserve overflow accesses in callback order. There is no room
+         * for their values. A width of zero denotes an unused slot. */
+        rec.reserved[TRACE_RESERVED_FEATURES] |= TRACE_FEATURE_EXTRA_MEMORY;
+        uint8_t *extra = meta + META_EXTRA_MEMORY + EXTRA_MEMORY_SIZE * extras++;
+        memcpy(extra, &op->addr, 8);
+        memcpy(extra + 8, &pa, 8);
+        extra[16] = op->size;
+        extra[17] = (uint8_t)(write | (valid << 1) | (op->pa_is_io << 2));
+        stats.extra_mem_ops++;
+        continue;
+      }
+      if (valid) meta[META_PA_VALID + write] |= (uint8_t)(1u << slot);
+      if (op->pa_is_io) meta[META_MMIO + write] |= (uint8_t)(1u << slot);
+      if (op->has_value) meta[META_VALUE_VALID + write] |= (uint8_t)(1u << slot);
+      if (write) {
+        rec.destination_memory[slot] = op->addr;
+        rec.destination_memory_pa[slot] = pa;
+        rec.destination_memory_size[slot] = op->size;
+        if (op->has_value) memcpy(rec.destination_memory_value[slot], op->value, op->size);
       } else {
-        if (src_mem_idx < NUM_INSTR_SOURCES) {
-          rec.source_memory[src_mem_idx]      = mem_ops[m].addr;
-          rec.source_memory_size[src_mem_idx]  = mem_ops[m].size;
-          if (mem_ops[m].pa_valid && !mem_ops[m].pa_is_io) {
-            rec.source_memory_pa[src_mem_idx] = mem_ops[m].paddr;
-          }
-          if (mem_ops[m].has_value && mem_ops[m].value_len > 0) {
-            uint8_t copy_len = mem_ops[m].value_len;
-            if (copy_len > MAX_MEM_VALUE_SIZE) copy_len = MAX_MEM_VALUE_SIZE;
-            memcpy(rec.source_memory_value[src_mem_idx],
-                   mem_ops[m].value, copy_len);
-          }
-          src_mem_idx++;
-        } else {
-          stats.mem_overflow++;
-        }
+        rec.source_memory[slot] = op->addr;
+        rec.source_memory_pa[slot] = pa;
+        rec.source_memory_size[slot] = op->size;
+        if (op->has_value) memcpy(rec.source_memory_value[slot], op->value, op->size);
       }
     }
 
-    if (src_mem_idx > 0 || dst_mem_idx > 0) stats.mem_insns++;
+    if (nmem) stats.mem_insns++;
 
     /* Track stats */
     stats.total_insns++;
@@ -864,6 +974,10 @@ int main(int argc, char **argv)
 
 done:
   if (verbose) fprintf(stderr, "\n");
+  /* Validate the whole sidecar, including entries beyond a -n prefix. */
+  while (!exit_status && asids.pending)
+    if (!next_asid(&asids)) exit_status = 1;
+  if (asids.fp) fclose(asids.fp);
 
   uint64_t emitted = writer->total_written / sizeof(input_instr_v2);
   if (!exit_status && !emitted) {
@@ -908,7 +1022,11 @@ done:
          stats.total_insns ? 100.0 * stats.mem_insns / stats.total_insns : 0);
   printf("  Decode failures:      %" PRIu64 "\n", stats.decode_failures);
   printf("  Extended registers:   %" PRIu64 "\n", stats.extended_registers);
+  printf("  Extra memory ops:     %" PRIu64 "\n", stats.extra_mem_ops);
   printf("  Mem op overflows:     %" PRIu64 "\n", stats.mem_overflow);
+  if (stats.mem_overflow)
+    fprintf(stderr, "WARNING: dropped %" PRIu64 " memory ops beyond the base and extension slots\n",
+            stats.mem_overflow);
   printf("  Type INT:             %" PRIu64 "\n", stats.type_int);
   printf("  Type FP:              %" PRIu64 "\n", stats.type_fp);
   printf("  Type SIMD:            %" PRIu64 "\n", stats.type_simd);
