@@ -35,6 +35,8 @@ arch=auto,capture_pa=on,values=on \
  *   #                              explicit value overrides detection)
  *   #   capture_pa=on|off|1|0     (default: on — capture guest physical
  *   #                              addresses via qemu_plugin_get_hwaddr)
+ *   #   capture_asid=on|off|1|0   (default: off, AArch64 EL0/EL1 only,
+ *   #                              emits .asid maps for raw2champsim)
  *   #   values=on|off|1|0         (default: on — capture memory values,
  *   #                              gated at VALUE_API_CAP bytes)
  *
@@ -228,8 +230,18 @@ typedef struct
 
 typedef struct
 {
-    /* Output file */
+    struct qemu_plugin_register *ttbr[2], *tcr, *pstate;
+    GByteArray *scratch;
+    FILE *fp;
+    char *temporary;
+    uint16_t previous;
+} AsidState;
+
+typedef struct
+{
+    /* Output file and optional ASID sidecar */
     FILE *outfile;
+    AsidState asid;
 
     /* Uncompressed input buffer (instructions are appended here) */
     uint8_t *inbuf;
@@ -328,6 +340,7 @@ static _Atomic uint64_t trigger_skipped_insns = 0; /* instructions skipped befor
 static int trace_arch = -1;               /* TRACE_ARCH_*; -1 = unresolved */
 static int arch_override = -1;            /* from arch= knob; -1 = auto */
 static bool capture_pa = true;            /* capture_pa= knob */
+static bool capture_asid = false;         /* capture_asid= knob */
 static bool capture_values = true;        /* values= knob */
 static uint64_t kernel_addr_thresh = 0;   /* set from trace_arch */
 static const char plugin_commit_str[] = CSTF_COMMIT_STR;
@@ -613,8 +626,136 @@ static inline void extract_mem_value(qemu_plugin_meminfo_t meminfo,
  * one chunk per vCPU named trace_vcpu<V>.raw.zst, no manifest.
  * ================================================================ */
 
+static void chunk_path(const VcpuState *vs, char *path, size_t size, const char *suffix)
+{
+    if (chunking_active())
+        snprintf(path, size, "%s/trace_vcpu%u_c%05u.%s", output_dir,
+                 vs->vcpu_id, vs->chunk_index, suffix);
+    else
+        snprintf(path, size, "%s/trace_vcpu%u.%s", output_dir, vs->vcpu_id, suffix);
+}
+
+/* Discover handles on the owning vCPU. Register names in the AArch64
+ * system-register feature are uppercase on QEMU 10.0.13. */
+static void asid_vcpu_init(qemu_plugin_id_t id, unsigned int index)
+{
+    if (index >= MAX_VCPUS || !trace_vcpu[index])
+        return;
+    VcpuState *vs = &vcpu_state[index];
+    AsidState *a = &vs->asid;
+    GArray *regs = qemu_plugin_get_registers();
+    a->ttbr[0] = a->ttbr[1] = a->tcr = a->pstate = NULL;
+    for (guint i = 0; i < regs->len; ++i)
+    {
+        qemu_plugin_reg_descriptor reg = g_array_index(regs, qemu_plugin_reg_descriptor, i);
+        if (!g_ascii_strcasecmp(reg.name, "ttbr0_el1")) a->ttbr[0] = reg.handle;
+        else if (!g_ascii_strcasecmp(reg.name, "ttbr1_el1")) a->ttbr[1] = reg.handle;
+        else if (!g_ascii_strcasecmp(reg.name, "tcr_el1")) a->tcr = reg.handle;
+        else if (!g_ascii_strcasecmp(reg.name, "cpsr")) a->pstate = reg.handle;
+    }
+    g_array_free(regs, TRUE);
+    if (!a->ttbr[0] || !a->ttbr[1] || !a->tcr || !a->pstate)
+        output_error(vs, "capturing ASID", "QEMU must expose TTBR0_EL1, TTBR1_EL1, TCR_EL1 and CPSR");
+    if (!a->scratch)
+        a->scratch = g_byte_array_sized_new(8);
+}
+
+static bool read_asid_register(AsidState *a, struct qemu_plugin_register *reg,
+                               void *dest, int size)
+{
+    g_byte_array_set_size(a->scratch, 0);
+    if (qemu_plugin_read_register(reg, a->scratch) != size || a->scratch->len != (guint)size)
+        return false;
+    memcpy(dest, a->scratch->data, size);
+    return true;
+}
+
+/* At the entry to a captured instruction, chunk_insn_count is precisely
+ * its zero-based index. An MSR changes the next instruction's context. */
+static bool record_asid(VcpuState *vs)
+{
+    AsidState *a = &vs->asid;
+    uint32_t pstate;
+    uint64_t tcr, ttbr;
+    if (!a->scratch || !read_asid_register(a, a->pstate, &pstate, sizeof(pstate)) ||
+        !read_asid_register(a, a->tcr, &tcr, sizeof(tcr)) ||
+        !read_asid_register(a, a->ttbr[(tcr >> 22) & 1], &ttbr, sizeof(ttbr)))
+    {
+        output_error(vs, "capturing ASID", "cannot read AArch64 register state");
+        return false;
+    }
+    if (pstate & 0x18) /* nRW or EL[1]: AArch32, EL2 or EL3 */
+    {
+        output_error(vs, "capturing ASID", "requires AArch64 EL0/EL1 execution");
+        return false;
+    }
+
+    /* TCR_EL1.A1 selects the TTBR above. AS selects 8 or 16 bits. */
+    uint16_t asid = (uint16_t)(ttbr >> 48);
+    if (!(tcr & (UINT64_C(1) << 36)))
+        asid &= 0xff;
+    if (vs->chunk_insn_count && asid == a->previous)
+        return true;
+
+    if (!a->fp)
+    {
+        char path[4200];
+        chunk_path(vs, path, sizeof(path), "asid");
+        a->temporary = g_strdup_printf("%s.tmp.XXXXXX", path);
+        int fd = g_mkstemp(a->temporary);
+        if (fd < 0 || !(a->fp = fdopen(fd, "w")))
+        {
+            output_error(vs, "creating ASID map", strerror(errno));
+            if (fd >= 0)
+            {
+                close(fd);
+                unlink(a->temporary);
+            }
+            g_clear_pointer(&a->temporary, g_free);
+            return false;
+        }
+    }
+    if (fprintf(a->fp, "%" PRIu64 " %u\n", vs->chunk_insn_count, (unsigned)asid) < 0 ||
+        ferror(a->fp))
+    {
+        output_error(vs, "writing ASID map", strerror(errno));
+        return false;
+    }
+    a->previous = asid;
+    return true;
+}
+
+static void close_asid_map(VcpuState *vs)
+{
+    AsidState *a = &vs->asid;
+    if (!a->fp)
+        return;
+    if (fclose(a->fp) != 0)
+        output_error(vs, "closing ASID map", strerror(errno));
+    a->fp = NULL;
+    char path[4200];
+    chunk_path(vs, path, sizeof(path), "asid");
+    /* Publish a complete map only, without replacing an existing file. */
+    if (!vs->output_failed && link(a->temporary, path) != 0)
+        output_error(vs, "publishing ASID map", strerror(errno));
+    if (unlink(a->temporary) != 0)
+        output_error(vs, "removing temporary ASID map", strerror(errno));
+    g_clear_pointer(&a->temporary, g_free);
+}
+
 static bool open_chunk(VcpuState *vs)
 {
+    char filepath[4200];
+    if (capture_asid)
+    {
+        struct stat st;
+        chunk_path(vs, filepath, sizeof(filepath), "asid");
+        if (lstat(filepath, &st) == 0 || errno != ENOENT)
+        {
+            output_error(vs, "ASID map requires a fresh path", filepath);
+            return false;
+        }
+    }
     /* Fresh compressed stream for this chunk. */
     vs->inbuf_pos = 0;
 
@@ -629,19 +770,7 @@ static bool open_chunk(VcpuState *vs)
     ZSTD_CCtx_setParameter(vs->cctx, ZSTD_c_checksumFlag, 1);
 
     /* Filename: plain when not chunking, _c<KKKKK> when rotating OR sampling. */
-    char filepath[4200];
-    if (chunking_active())
-    {
-        snprintf(filepath, sizeof(filepath),
-                 "%s/trace_vcpu%u_c%05u.raw.zst",
-                 output_dir, vs->vcpu_id, vs->chunk_index);
-    }
-    else
-    {
-        snprintf(filepath, sizeof(filepath), "%s/trace_vcpu%u.raw.zst",
-                 output_dir, vs->vcpu_id);
-    }
-
+    chunk_path(vs, filepath, sizeof(filepath), "raw.zst");
     vs->outfile = fopen(filepath, "wbx");
     if (!vs->outfile)
     {
@@ -697,6 +826,7 @@ static void close_chunk(VcpuState *vs)
     if (fclose(vs->outfile) != 0)
         output_error(vs, "closing trace", strerror(errno));
     vs->outfile = NULL;
+    close_asid_map(vs);
     if (vs->cctx)
     {
         ZSTD_freeCCtx(vs->cctx);
@@ -921,6 +1051,8 @@ static void insn_exec_cb(unsigned int vcpu_index, void *userdata)
         }
     }
 
+    if (capture_asid && !record_asid(vs))
+        return;
     InsnMeta *meta = (InsnMeta *)userdata;
 
     vs->has_pending = true;
@@ -1037,7 +1169,7 @@ static void tb_trans_cb(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
         qemu_plugin_insn_data(insn, meta->bytes, meta->size);
 
         qemu_plugin_register_vcpu_insn_exec_cb(
-            insn, insn_exec_cb, QEMU_PLUGIN_CB_NO_REGS, meta);
+            insn, insn_exec_cb, capture_asid ? QEMU_PLUGIN_CB_R_REGS : QEMU_PLUGIN_CB_NO_REGS, meta);
 
         qemu_plugin_register_vcpu_mem_cb(
             insn, mem_cb, QEMU_PLUGIN_CB_NO_REGS, QEMU_PLUGIN_MEM_RW, NULL);
@@ -1148,6 +1280,14 @@ static bool parse_args(int argc, char **argv)
                 return false;
             }
         }
+        else if (g_str_has_prefix(arg, "capture_asid="))
+        {
+            if (!parse_onoff(arg + 13, &capture_asid))
+            {
+                fprintf(stderr, "[%s] capture_asid= must be on|off|1|0\n", PLUGIN_NAME);
+                return false;
+            }
+        }
         else if (g_str_has_prefix(arg, "values="))
         {
             if (!parse_onoff(arg + 7, &capture_values))
@@ -1198,7 +1338,7 @@ static bool parse_args(int argc, char **argv)
             fprintf(stderr, "Usage: -plugin %s.so"
                             "[,outdir=<path>][,vcpus=<range>][,limit=<N>]"
                             "[,trigger=<host-file>][,arch=auto|x86_64|aarch64]"
-                            "[,capture_pa=on|off][,values=on|off]"
+                            "[,capture_pa=on|off][,capture_asid=on|off][,values=on|off]"
                             "[,rotate=<N>]"
                             "[,sample_len=<N>][,sample_gap=<M>]"
                             "[,sample_count=<K>][,sample_clock=user|all]"
@@ -1272,6 +1412,7 @@ static void plugin_atexit(qemu_plugin_id_t id, void *userdata)
         }
 
         close_chunk(vs);
+        g_clear_pointer(&vs->asid.scratch, g_byte_array_unref);
 
         if (vs->inbuf)
         {
@@ -1417,6 +1558,12 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
         fprintf(stderr, "[%s] ERROR: cannot determine arch from QEMU target "
                         "'%s'; pass arch=x86_64 or arch=aarch64 explicitly\n",
                 PLUGIN_NAME, info->target_name ? info->target_name : "?");
+        return -1;
+    }
+
+    if (capture_asid && (profile_mode || trace_arch != TRACE_ARCH_AARCH64 || detected != TRACE_ARCH_AARCH64))
+    {
+        fprintf(stderr, "[%s] ERROR: capture_asid requires AArch64 system tracing without profile mode\n", PLUGIN_NAME);
         return -1;
     }
 
@@ -1570,6 +1717,11 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
     }
 
     /* Register callbacks */
+    if (capture_asid)
+    {
+        fprintf(stderr, "[%s] ASID capture: AArch64 EL0/EL1, one .asid map per nonempty chunk\n", PLUGIN_NAME);
+        qemu_plugin_register_vcpu_init_cb(id, asid_vcpu_init);
+    }
     qemu_plugin_register_flush_cb(id, free_tb_metadata);
     qemu_plugin_register_vcpu_tb_trans_cb(id, tb_trans_cb);
     qemu_plugin_register_atexit_cb(id, plugin_atexit, NULL);

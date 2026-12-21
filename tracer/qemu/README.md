@@ -132,8 +132,39 @@ regular output file. Failed conversions leave that file intact.
 
 ### Optional address-space IDs
 
-Use `--asid-map` when you know the guest address-space switches for the
-captured vCPU. Supply two decimal integers per line, the zero-based raw
+For an AArch64 guest running at EL0/EL1, add `capture_asid=on` to the QEMU
+plugin arguments. The default is off. Use a fresh output directory on a
+filesystem that supports hard links. For example, use this plugin argument
+and then convert the completed trace with its matching map.
+
+```bash
+-plugin "$PWD/tracer/qemu/plugin/champsim_tracer.so,outdir=$out,vcpus=0,limit=20000000,arch=aarch64,capture_asid=on"
+
+tracer/qemu/converter/raw2champsim --asid-map "$out/trace_vcpu0.asid" \
+  "$out/trace_vcpu0.raw.zst" "$out/tagged.champsim2.zst"
+```
+
+At each recorded instruction the plugin reads the current EL1 translation
+registers through the [QEMU register API](https://github.com/qemu/qemu/blob/v10.0.13/include/qemu/qemu-plugin.h).
+[`TCR_EL1.A1` and `AS`](https://support.arm.com/documentation/ddi0601/2024-12/AArch64-Registers/TCR-EL1--Translation-Control-Register--EL1-)
+select TTBR0_EL1 or TTBR1_EL1 and the 8-bit or 16-bit ASID. The map records
+the first ID and subsequent changes. This adds register reads to capture
+and leaves the raw v3 layout unchanged. An ASID can be reused by the OS.
+The map does not track VMIDs, TLB invalidations or process lifetimes.
+
+Each nonempty vCPU file gets a separate map, including each rotated chunk
+and sampling window (for example, `trace_vcpu0_c00000.asid`). Indices begin
+at zero in each file and exclude instructions skipped before the trigger
+or between sample windows. Use only completed files and check the QEMU log
+for `ERROR:` or `[output failed]`. A register or output error stops that
+vCPU's capture even if QEMU exits normally. AArch32, EL2/EL3 execution and
+`profile=on` are unsupported with this option.
+
+Run `make -C tracer/qemu/plugin test-asid` to check a bare-metal guest
+that switches TTBRs and ASID widths, including rotation and sampling.
+This test uses the same dependencies as the microbenchmark above.
+
+You can also provide your own map. Supply two decimal integers per line, the zero-based raw
 instruction index in this file and the ASID (0–65535). Start at index 0
 and use strictly increasing indices. Blank lines and `#` comments are
 allowed. Each ID applies up to the next change or the end of the file.
@@ -196,7 +227,7 @@ The converter sets these feature bits in `reserved[1]` as applicable.
 | `0x08` | Append up to three destinations in `reserved[3..5]` and two sources in `reserved[6..7]`. Zero denotes an unused slot. |
 | `0x10` | A64 opcode and memory masks in bytes 144–191. |
 | `0x20` | A 16-bit ASID is present in the metadata. |
-| `0x40` | The metadata contains one or two additional memory accesses. |
+| `0x40` | The metadata contains up to five additional memory accesses. |
 
 The QEMU plugin captures at most 16 bytes per value. With bit `0x10` set,
 the remaining 48 bytes of `source_memory_value[0]` carry metadata even for
@@ -211,7 +242,7 @@ record. Integers are little-endian.
 | 150–151 | MMIO masks, first reads then writes. |
 | 152–153 | Captured value valid masks, first reads then writes. |
 | 154–155 | Optional ASID. |
-| 156–173, 174–191 | Extra memory accesses in callback order. Each contains VA (8 bytes), PA (8), width (1) and flags (1). Flag bits `0x01`, `0x02`, `0x04` mean write, valid RAM PA and MMIO. Unused slots are zero. |
+| 156–173, 174–191, 220–237, 238–255, 284–301 | Extra accesses in callback order, two per source value tail. Each contains VA (8 bytes), PA (8), width (1) and flags (1). Flag bits `0x01`, `0x02`, `0x04` mean write, valid RAM PA and MMIO. Unused slots are zero. |
 
 Each mask bit corresponds to the original slot in that direction. These
 bits distinguish valid zero addresses and values from missing data.
@@ -234,11 +265,11 @@ record layout but ignore the new bits and dependencies.
   distinct source and five destination registers. If a decoded register
   list exceeds these limits, conversion stops and reports the PC.
   Scalar FP and vector register operations share the SIMD class.
-- Base slots hold up to four reads and two writes. Two additional slots
-  are shared between reads and writes and carry addresses and widths only.
-  **Extra memory ops** counts accesses saved in these slots. The converter
-  warns and increments **Mem op overflows** for any further accesses it drops.
-  The raw plugin itself records at most seven accesses per instruction.
+- Base slots hold up to four reads and two writes. Five additional slots
+  are shared between reads and writes and carry addresses, widths and flags.
+  **Extra memory ops** counts accesses saved in these slots. This covers any
+  mix of the raw plugin's maximum seven accesses per instruction. Check the
+  plugin log for drops before conversion.
 - The plugin captures guest virtual addresses, available guest physical
   addresses and values up to 16 bytes. Invalid and MMIO physical addresses
   map to zero. Privilege is estimated from the PC, so bare-metal results

@@ -40,13 +40,17 @@ QEMU_PLUGIN_HEADER := $(firstword $(wildcard $(QEMU_PREFIX)/include/qemu-plugin.
 GIT_COMMIT := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 GIT_DIRTY  := $(shell git diff --quiet HEAD -- . 2>/dev/null || echo -dirty)
 
-.PHONY: all plugin inspector clean check-deps
+.PHONY: all plugin inspector clean check-deps test-asid
 
 all: plugin inspector
 
 plugin: $(PLUGIN)
 
 inspector: $(INSPECTOR)
+
+test-asid: plugin
+	$(MAKE) -C ../converter
+	python3 tests/test_asid.py
 
 $(PLUGIN): champsim_tracer.c $(QEMU_PLUGIN_HEADER) | check-deps
 	@if [ -z "$(QEMU_PLUGIN_HEADER)" ]; then \
