@@ -485,6 +485,7 @@ champsim::static_environment::static_environment(const runtime_config& cfg)
                            .dib_hit_buffer_size(cfg.positive_value<std::size_t>(key + ".dib.hit_buffer_size", 32)));
     cores.back().use_trace_pa = cfg.value<bool>(key + ".aarch64.use_trace_pa", true);
     cores.back().mmio_latency = cfg.value<unsigned>(key + ".aarch64.mmio_latency", 100);
+    cores.back().arm_execution.configure(cfg, key);
   }
 
   select_modules(cfg);

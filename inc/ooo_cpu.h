@@ -33,6 +33,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "aarch64_execution.h"
 #include "bandwidth.h"
 #include "champsim.h"
 #include "channel.h"
@@ -135,6 +136,7 @@ public:
   std::deque<LSQ_ENTRY> SQ;
   bool use_trace_pa = true;
   unsigned mmio_latency = 100;
+  champsim::aarch64::execution_model arm_execution;
 
   // Constants
   const std::size_t IFETCH_BUFFER_SIZE, DISPATCH_BUFFER_SIZE, DECODE_BUFFER_SIZE, REGISTER_FILE_SIZE, ROB_SIZE, SQ_SIZE, DIB_HIT_BUFFER_SIZE;

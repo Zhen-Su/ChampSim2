@@ -9,7 +9,7 @@ struct memory_core {
   CACHE l1i{champsim::cache_builder{}.sets(1).ways(1)};
   champsim::channel fetch;
   champsim::channel bus{8, 8, 8, champsim::data::bits{6}, false};
-  O3_CPU core{champsim::core_builder{}.l1i(&l1i).fetch_queues(&fetch).data_queues(&bus).lq_size(16).sq_size(16).l1d_bandwidth(champsim::bandwidth::maximum_type{4})};
+  O3_CPU core{champsim::core_builder{}.l1i(&l1i).fetch_queues(&fetch).data_queues(&bus).register_file_size(16).lq_size(16).sq_size(16).l1d_bandwidth(champsim::bandwidth::maximum_type{4})};
 
   memory_core() { core.warmup = false; }
 
@@ -154,4 +154,34 @@ TEST_CASE_METHOD(memory_core, "A64 address spaces separate DIB entries and virtu
   core.do_check_dib(other);
   CHECK_FALSE(other.decoded);
   CHECK(core.SQ[0].lq_depend_on_me.empty());
+}
+
+TEST_CASE_METHOD(memory_core, "A64 pair AGU wakes the base before either data result is available")
+{
+  champsim::runtime_config cfg;
+  cfg.set("test.aarch64.enabled=true");
+  core.arm_execution.configure(cfg, "test");
+  auto raw = arm_access(0x2000, 0x3000, 16);
+  raw.reserved[1] |= champsim::TRACE_FEATURE_EXTENDED_REGISTERS;
+  raw.destination_registers[0] = 93;
+  raw.destination_registers[1] = 94;
+  raw.reserved[3] = 6;
+  raw.source_registers[0] = 6;
+  auto* meta = raw.source_memory_value[0] + 16;
+  meta[0] = 0xfd;
+  meta[1] = 0x7b;
+  meta[2] = 0xc1;
+  meta[3] = 0xa8; // ldp x29, x30, [sp], #16
+  auto& pair = core.ROB.emplace_back(0, raw);
+  core.do_init_instruction(pair);
+  REQUIRE(pair.num_loads() == 2);
+  REQUIRE(pair.arm_base_destination == 2);
+  core.do_scheduling(pair);
+  core.do_execution(pair);
+  pair.ready_time = {};
+  core.complete_inflight_instruction();
+  CHECK_FALSE(pair.completed);
+  CHECK_FALSE(core.reg_allocator.isValid(pair.destination_registers[0]));
+  CHECK_FALSE(core.reg_allocator.isValid(pair.destination_registers[1]));
+  CHECK(core.reg_allocator.isValid(pair.destination_registers[2]));
 }

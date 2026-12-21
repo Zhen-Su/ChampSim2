@@ -191,6 +191,17 @@ bool O3_CPU::do_init_instruction(ooo_model_instr& arch_instr)
   // write (including pre/post-index writeback) and participates in renaming.
   if (!arch_instr.is_aarch64)
     ::do_stack_pointer_folding(arch_instr);
+  if (arch_instr.arm_metadata && arm_execution.enabled()) {
+    arch_instr.arm_memory.split_pair(arch_instr.arm_opcode);
+    if (champsim::aarch64::writes_base(arch_instr.arm_opcode)) {
+      const auto rn = (arch_instr.arm_opcode >> 5) & 31;
+      const auto base = rn == 31 ? champsim::REG_STACK_POINTER : static_cast<int>(64 + rn);
+      const auto& dest = arch_instr.destination_registers;
+      const auto it = std::find(dest.begin(), dest.end(), base);
+      if (it != dest.end())
+        arch_instr.arm_base_destination = static_cast<int8_t>(it - dest.begin());
+    }
+  }
   return do_predict_branch(arch_instr);
 }
 
@@ -393,8 +404,8 @@ long O3_CPU::decode_instruction()
     }
   };
 
-  auto do_dib_hit = [&, this](auto& dib_entry) {
-    dib_entry.ready_time = this->current_time + (this->warmup ? champsim::chrono::clock::duration{} : this->DISPATCH_LATENCY);
+  auto do_dib_hit = [&, this](auto& hit) {
+    hit.ready_time = this->current_time + (this->warmup ? champsim::chrono::clock::duration{} : this->DISPATCH_LATENCY);
   };
 
   std::for_each(decode_buffer_begin, decode_buffer_end, do_decode);
@@ -517,7 +528,8 @@ long O3_CPU::execute_instruction()
     if (rob_it->scheduled && !rob_it->executed && rob_it->ready_time <= current_time) {
       bool ready = std::all_of(std::begin(rob_it->source_registers), std::end(rob_it->source_registers),
                                [&alloc = std::as_const(reg_allocator)](auto srcreg) { return alloc.isValid(srcreg); });
-      if (ready) {
+      if (ready && (warmup || !rob_it->arm_metadata ||
+                    arm_execution.issue(rob_it->arm_opcode, static_cast<uint64_t>(current_time.time_since_epoch() / clock_period), rob_it->num_mem_ops() != 0))) {
         do_execution(*rob_it);
         exec_bw.consume();
       }
@@ -530,7 +542,10 @@ long O3_CPU::execute_instruction()
 void O3_CPU::do_execution(ooo_model_instr& instr)
 {
   instr.executed = true;
-  instr.ready_time = current_time + (warmup ? champsim::chrono::clock::duration{} : EXEC_LATENCY);
+  auto latency = EXEC_LATENCY;
+  if (instr.arm_metadata && arm_execution.enabled())
+    latency = arm_execution.latency(instr.arm_opcode, instr.num_mem_ops() != 0) * clock_period;
+  instr.ready_time = current_time + (warmup ? champsim::chrono::clock::duration{} : latency);
   if (!warmup && std::any_of(instr.arm_memory.fragments.begin(), instr.arm_memory.fragments.end(), [](const auto& access) { return access.io; }))
     instr.ready_time += mmio_latency * clock_period;
 
@@ -784,6 +799,11 @@ long O3_CPU::complete_inflight_instruction()
   // update ROB entries with completed executions
   champsim::bandwidth complete_bw{EXEC_WIDTH};
   for (auto rob_it = std::begin(ROB); rob_it != std::end(ROB) && complete_bw.has_remaining(); ++rob_it) {
+    // The AGU computes the new base independently of the load result.
+    if (rob_it->executed && rob_it->arm_base_destination >= 0 && rob_it->ready_time <= current_time) {
+      reg_allocator.complete_dest_register(rob_it->destination_registers.at(static_cast<std::size_t>(rob_it->arm_base_destination)));
+      rob_it->arm_base_destination = -1;
+    }
     if (rob_it->executed && !rob_it->completed && (rob_it->ready_time <= current_time) && rob_it->completed_mem_ops == rob_it->num_mem_ops()) {
       do_complete_execution(*rob_it);
       complete_bw.consume();

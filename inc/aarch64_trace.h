@@ -39,7 +39,31 @@ struct memory {
       pa += bytes;
     }
   }
+
+  // Some QEMU backends emit one combined access, others emit one per
+  // register. Split a combined, aligned pair only once.
+  void split_pair(uint32_t opcode)
+  {
+    if (fragments.size() != 1 || (opcode & 0x3a000000u) != 0x28000000u)
+      return;
+    const auto bytes = (opcode & (1u << 26)) ? 4u << (opcode >> 30) : 4u << (opcode >> 31);
+    const auto first = fragments.front();
+    if (first.width != 2 * bytes || first.io)
+      return;
+    fragments.front().width = static_cast<uint8_t>(bytes);
+    fragments.push_back({first.va + bytes, first.pa + bytes, static_cast<uint8_t>(bytes), first.physical, false});
+    if (loads != 0)
+      ++loads;
+  }
 };
+
+inline bool writes_base(uint32_t opcode)
+{
+  const bool pair = (opcode & 0x3a800000u) == 0x28800000u; // pair pre/post-index
+  const bool single = (opcode & 0x3b200400u) == 0x38000400u; // single pre/post-index
+  const bool structure = (opcode & 0xbe800000u) == 0x0c800000u; // NEON post-index
+  return pair || single || structure;
+}
 
 inline uint64_t little_endian(const unsigned char* ptr, unsigned length)
 {

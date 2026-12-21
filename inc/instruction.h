@@ -104,6 +104,7 @@ struct ooo_model_instr : champsim::program_ordered<ooo_model_instr> {
   bool is_aarch64 = false;
   bool arm_metadata = false;
   bool explicit_asid = false;
+  int8_t arm_base_destination = -1;
   uint32_t arm_opcode = 0;
   bool branch_taken = false;
   bool branch_prediction = false;

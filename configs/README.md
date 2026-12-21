@@ -55,6 +55,48 @@ configurable -- `[meta].build_id` must match too, or the binaries are
 different machines.
 
 
+## AArch64 execution example
+
+[`arm64.toml`](arm64.toml) enables a per-core AArch64 timing model and selects
+four levels of page tables with 4 KiB PTE pages. The standard build also uses
+4 KiB data pages, set separately in `inc/defs.h`. The values are illustrative
+and have no calibration to a particular processor.
+
+```sh
+bin/champsim --config configs/arm64.toml --trace-version 2 -w 1000 -i 10000 -- arm64.champsim2.zst
+```
+
+Use the [QEMU tracer and converter](../tracer/qemu/README.md) to generate a v2
+trace with AArch64 opcode metadata. With `ooo_cpu.cpu0.aarch64.enabled = true`,
+these instructions use the selected class latency in place of `execute_latency`.
+Older records without opcode metadata and other architectures keep the standard
+execution path. For a control run with the same page tables, add
+`--set ooo_cpu.cpu0.aarch64.enabled=false` after the configuration file. The
+model is disabled by default.
+
+Each group under `ooo_cpu.cpu0.aarch64` has independent `ports`, a completion
+`latency`, and an `initiation_interval` between consecutive issues on the same
+port. Both times are positive integers in core cycles. For example, two ports
+with an interval of three allow two starts every three cycles. The core's
+`execute_width` still limits total issue across all groups.
+
+| Group | Instructions |
+| --- | --- |
+| `agu` | Any recorded memory access, including vector loads and stores. Latency covers address generation before memory service. |
+| `multiply` | Integer three-source multiply family, including MUL, MADD and MSUB |
+| `divide` | Integer SDIV and UDIV |
+| `fp` | Scalar floating-point operations, including FDIV |
+| `simd` | Remaining Advanced SIMD and floating-point encodings |
+| `integer` | Other instructions, including branches and unclassified opcodes |
+
+The classifier uses broad [A64 opcode groups](https://github.com/qemu/qemu/blob/master/target/arm/tcg/a64.decode).
+It has no separate SVE/SME timing, dynamic divide latency or shared execution
+ports across groups. A register-pair memory instruction such as LDP or STP
+reserves `pair_agu_cost` AGU ports together and counts as one instruction
+against `execute_width`. The cost must be 1 or 2 and cannot exceed `agu.ports`.
+Set it to 1 when exploring a single AGU.
+
+
 ## Native memory example
 
 `ramulator2.toml` selects native memory in a build made with

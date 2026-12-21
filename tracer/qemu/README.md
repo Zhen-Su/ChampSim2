@@ -175,8 +175,9 @@ bin/champsim --trace-version 2 -w 1000 -i 10000 -- "$out/arm64.champsim2.zst"
 
 For example, `LDP X29, X30, [SP], #16` reads SP and writes X29, X30 and SP.
 The simulator now renames all three destinations. A later instruction that
-reads SP waits for the load to complete. The model still completes these
-writes together as one instruction. **Extended registers** counts instructions
+reads SP waits until writeback. With [A64 execution timing](../../configs/arm64.toml)
+enabled on a new conversion the address unit can make SP ready before the
+load returns. Without it the writes complete together. **Extended registers** counts instructions
 that needed additional slots.
 
 The decoder also corrects Capstone operand directions for flag-setting

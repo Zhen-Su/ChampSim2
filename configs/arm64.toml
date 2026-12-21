@@ -1,0 +1,44 @@
+# Illustrative AArch64 execution and translation settings for a single core.
+# These are experiment parameters without calibration to a particular CPU.
+# bin/champsim --config configs/arm64.toml --trace-version 2 -w 1000 -i 10000 -- arm64.champsim2.zst
+
+# The standard build fixes PAGE_SIZE to 4096 bytes in inc/defs.h.
+[vmem]
+pte_page_size = 4096
+num_levels = 4
+
+# Only AArch64 records with opcode metadata use the execution model.
+# Each group has independent ports. Times are measured in core cycles.
+[ooo_cpu.cpu0.aarch64]
+enabled = true
+pair_agu_cost = 2
+
+[ooo_cpu.cpu0.aarch64.integer]
+latency = 1
+initiation_interval = 1
+ports = 3
+
+[ooo_cpu.cpu0.aarch64.multiply]
+latency = 3
+initiation_interval = 1
+ports = 1
+
+[ooo_cpu.cpu0.aarch64.divide]
+latency = 12
+initiation_interval = 12
+ports = 1
+
+[ooo_cpu.cpu0.aarch64.fp]
+latency = 4
+initiation_interval = 1
+ports = 2
+
+[ooo_cpu.cpu0.aarch64.simd]
+latency = 3
+initiation_interval = 1
+ports = 2
+
+[ooo_cpu.cpu0.aarch64.agu]
+latency = 1
+initiation_interval = 1
+ports = 2
