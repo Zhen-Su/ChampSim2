@@ -183,6 +183,16 @@ $ bin/champsim --toml run.toml -- trace.champsimtrace.xz
 $ bin/champsim --config run.toml -- trace.champsimtrace.xz   # same machine, same numbers
 ```
 
+## Batch experiments
+
+[AutoChamp for ChampSim2](tools/autochamp/README.md) runs one single-core binary
+across multiple runtime configurations and traces. It saves each run's TOML
+and log, then compares IPC and cache measurements in a CSV file.
+
+```bash
+python3 tools/autochamp/autochamp.py run tools/autochamp/prefetch.toml /data/*.champsim2.zst -j 2
+```
+
 # Optional Ramulator2 memory
 
 The default is `dram-model = "legacy"`, including in a native-enabled binary.

@@ -1,0 +1,22 @@
+# Compare L1D prefetchers on the same core. Supply trace paths on the command
+# line, or uncomment traces below and edit the paths relative to this file.
+# traces = ["/data/arm64/a.champsim2.zst", "/data/arm64/b.champsim2.zst"]
+files = ["../../configs/champsim_config.toml"]
+trace_version = 2
+warmup = 10_000
+instructions = 100_000
+jobs = 2
+baseline = "no"
+metrics = ["cache.cpu0_l1d.prefetch.issued", "cache.cpu0_l1d.prefetch.useful"]
+
+[[config]]
+name = "no"
+set = ["cache.cpu0_l1d.prefetcher=no"]
+
+[[config]]
+name = "ip_stride"
+set = ["cache.cpu0_l1d.prefetcher=ip_stride"]
+
+[[config]]
+name = "next_line"
+set = ["cache.cpu0_l1d.prefetcher=next_line"]
