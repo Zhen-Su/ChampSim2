@@ -3,6 +3,7 @@
 #include <limits>
 #include <sstream>
 #include <fmt/core.h>
+#include <fmt/ranges.h>
 
 #include "cache_stats.h"
 #include "core_stats.h"
@@ -21,6 +22,18 @@
 //     rounding never destroys information;
 //   * a ratio with a zero denominator is `nan` -- a real TOML float literal --
 //     rather than an omitted key, so the schema never varies between runs.
+
+TEST_CASE("AArch64 retirement counters include zeroes for events missing in the phase")
+{
+  cpu_stats stats{};
+  stats.arm.increment(arm_event::instructions);
+  stats.arm.increment(arm_event::dmb);
+  auto lines = champsim::toml_printer::format(stats, "core.cpu0");
+  const auto report = toml::parse(fmt::format("{}", fmt::join(lines, "\n")));
+  CHECK(report["core"]["cpu0"]["aarch64"]["dmb"].value_or(-1) == 1);
+  CHECK(report["core"]["cpu0"]["aarch64"]["isb"].value_or(-1) == 0);
+  CHECK((stats - stats).arm.total() == 0);
+}
 
 TEST_CASE("An empty core emits every key with a nan for each undefined ratio")
 {

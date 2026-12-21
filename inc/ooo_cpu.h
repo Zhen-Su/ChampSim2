@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "aarch64_execution.h"
+#include "aarch64_order.h"
 #include "bandwidth.h"
 #include "champsim.h"
 #include "channel.h"
@@ -72,6 +73,7 @@ struct LSQ_ENTRY : champsim::program_ordered<LSQ_ENTRY> {
   bool trace_pa_valid = false;
   bool io = false;
   bool partial_overlap = false;
+  bool last_atomic_store = false;
   champsim::address ip{};
   champsim::chrono::clock::time_point ready_time{champsim::chrono::clock::time_point::max()};
 
@@ -137,6 +139,9 @@ public:
   bool use_trace_pa = true;
   unsigned mmio_latency = 100;
   champsim::aarch64::execution_model arm_execution;
+  bool arm_ordering = true;
+  bool waiting_for_isb = false;
+  std::shared_ptr<champsim::aarch64::atomic_lines> atomic_lines{};
 
   // Constants
   const std::size_t IFETCH_BUFFER_SIZE, DISPATCH_BUFFER_SIZE, DECODE_BUFFER_SIZE, REGISTER_FILE_SIZE, ROB_SIZE, SQ_SIZE, DIB_HIT_BUFFER_SIZE;

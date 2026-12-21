@@ -431,6 +431,7 @@ champsim::static_environment::static_environment(const runtime_config& cfg)
   }
 
   cores.reserve(defs::num_cpus);
+  auto atomic_lines = std::make_shared<champsim::aarch64::atomic_lines>();
   for (std::size_t cpu = 0; cpu < defs::num_cpus; ++cpu) {
     const auto key = core_key(cpu);
     auto& l1i = caches.at(1 + (cpu * 6) + 3);
@@ -486,6 +487,9 @@ champsim::static_environment::static_environment(const runtime_config& cfg)
     cores.back().use_trace_pa = cfg.value<bool>(key + ".aarch64.use_trace_pa", true);
     cores.back().mmio_latency = cfg.value<unsigned>(key + ".aarch64.mmio_latency", 100);
     cores.back().arm_execution.configure(cfg, key);
+    cores.back().arm_ordering = cfg.value<bool>(key + ".aarch64.ordering", true);
+    if (defs::num_cpus > 1)
+      cores.back().atomic_lines = atomic_lines;
   }
 
   select_modules(cfg);

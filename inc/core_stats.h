@@ -1,11 +1,22 @@
 #ifndef CORE_STATS_H
 #define CORE_STATS_H
 
+#include <array>
 #include <cstdint>
 #include <string>
 
 #include "event_counter.h"
 #include "instruction.h"
+
+enum class arm_event : uint8_t {
+  instructions, opcode_records, explicit_asid, physical_fragments, fallback_fragments, mmio_fragments, split_accesses,
+  acquire, release, dmb, dsb, isb, exclusive_load, exclusive_store, atomic, clrex
+};
+
+inline constexpr std::array arm_event_names{
+    "instructions", "opcode_records", "explicit_asid", "physical_fragments", "fallback_fragments", "mmio_fragments", "split_accesses",
+    "acquire", "release", "dmb", "dsb", "isb", "exclusive_load", "exclusive_store", "atomic", "clrex"};
+static_assert(arm_event_names.size() == static_cast<std::size_t>(arm_event::clrex) + 1);
 
 struct cpu_stats {
   std::string name;
@@ -23,6 +34,7 @@ struct cpu_stats {
 
   champsim::stats::event_counter<branch_type> total_branch_types = {};
   champsim::stats::event_counter<branch_type> branch_type_misses = {};
+  champsim::stats::event_counter<arm_event> arm = {};
 
   // Decoded-instruction-buffer accesses. One lookup is charged per instruction
   // that reaches the fetch stage, so the two counters sum to one lookup per

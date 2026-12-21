@@ -95,7 +95,7 @@ void O3_CPU::initialize_instruction()
       std::min(FETCH_WIDTH, champsim::bandwidth::maximum_type{static_cast<long>(IFETCH_BUFFER_SIZE - std::size(IFETCH_BUFFER))})};
 
   bool stop_fetch = false;
-  while (current_time >= fetch_resume_time && instrs_to_read_this_cycle.has_remaining() && !stop_fetch && !std::empty(input_queue)) {
+  while (!waiting_for_isb && current_time >= fetch_resume_time && instrs_to_read_this_cycle.has_remaining() && !stop_fetch && !std::empty(input_queue)) {
     instrs_to_read_this_cycle.consume();
 
     stop_fetch = do_init_instruction(input_queue.front());
@@ -202,6 +202,8 @@ bool O3_CPU::do_init_instruction(ooo_model_instr& arch_instr)
         arch_instr.arm_base_destination = static_cast<int8_t>(it - dest.begin());
     }
   }
+  if (!warmup && arm_ordering && arch_instr.arm_metadata && champsim::aarch64::decode_order(arch_instr.arm_opcode) == champsim::aarch64::ordering::instruction)
+    waiting_for_isb = true;
   return do_predict_branch(arch_instr);
 }
 
@@ -524,12 +526,22 @@ void O3_CPU::do_scheduling(ooo_model_instr& instr)
 long O3_CPU::execute_instruction()
 {
   champsim::bandwidth exec_bw{EXEC_WIDTH};
+  champsim::aarch64::issue_window ordering;
   for (auto rob_it = std::begin(ROB); rob_it != std::end(ROB) && exec_bw.has_remaining(); ++rob_it) {
+    const bool memory = rob_it->num_mem_ops() != 0;
+    const auto op = rob_it->arm_metadata && arm_ordering ? champsim::aarch64::decode_order(rob_it->arm_opcode) : champsim::aarch64::ordering::normal;
+    const bool pending_store = !SQ.empty() && SQ.front().instr_id < rob_it->instr_id;
+    if (!warmup && arm_ordering && !ordering.admit(op, memory, rob_it->completed, pending_store))
+      continue;
     if (rob_it->scheduled && !rob_it->executed && rob_it->ready_time <= current_time) {
+      if (!warmup && arm_ordering && use_trace_pa && atomic_lines && memory && atomic_lines->conflicts(cpu, rob_it->arm_memory))
+        continue;
       bool ready = std::all_of(std::begin(rob_it->source_registers), std::end(rob_it->source_registers),
                                [&alloc = std::as_const(reg_allocator)](auto srcreg) { return alloc.isValid(srcreg); });
       if (ready && (warmup || !rob_it->arm_metadata ||
-                    arm_execution.issue(rob_it->arm_opcode, static_cast<uint64_t>(current_time.time_since_epoch() / clock_period), rob_it->num_mem_ops() != 0))) {
+                    arm_execution.issue(rob_it->arm_opcode, static_cast<uint64_t>(current_time.time_since_epoch() / clock_period), memory))) {
+        if (!warmup && use_trace_pa && atomic_lines && champsim::aarch64::atomic_write(op))
+          atomic_lines->reserve(cpu, rob_it->instr_id, rob_it->arm_memory);
         do_execution(*rob_it);
         exec_bw.consume();
       }
@@ -627,6 +639,8 @@ void O3_CPU::do_memory_scheduling(ooo_model_instr& instr)
     const auto dmem = instr.arm_memory.fragments.empty() ? instr.destination_memory.at(index) : instr.arm_memory.fragments.at(slot).va;
     SQ.emplace_back(dmem, instr.instr_id, instr.ip, instr.memory_asid()); // add it to the store queue
     describe(SQ.back(), slot);
+    SQ.back().last_atomic_store = instr.arm_metadata && arm_ordering && index + 1 == instr.num_stores() &&
+                                  champsim::aarch64::atomic_write(champsim::aarch64::decode_order(instr.arm_opcode));
   }
 
   if constexpr (champsim::debug_print) {
@@ -704,8 +718,6 @@ void O3_CPU::do_finish_store(const LSQ_ENTRY& sq_entry)
 
 bool O3_CPU::do_complete_store(const LSQ_ENTRY& sq_entry)
 {
-  if (sq_entry.io)
-    return true;
   CacheBus::request_type data_packet;
   data_packet.v_address = sq_entry.virtual_address;
   data_packet.trace_pa = sq_entry.trace_pa;
@@ -718,7 +730,10 @@ bool O3_CPU::do_complete_store(const LSQ_ENTRY& sq_entry)
     fmt::print("[SQ] {} instr_id: {} vaddr: {}\n", __func__, data_packet.instr_id, data_packet.v_address);
   }
 
-  return L1D_bus.issue_write(data_packet);
+  const auto accepted = sq_entry.io || L1D_bus.issue_write(data_packet);
+  if (accepted && sq_entry.last_atomic_store && atomic_lines)
+    atomic_lines->release(cpu, sq_entry.instr_id);
+  return accepted;
 }
 
 bool O3_CPU::execute_load(const LSQ_ENTRY& lq_entry)
@@ -746,6 +761,8 @@ void O3_CPU::do_complete_execution(ooo_model_instr& instr)
   }
 
   instr.completed = true;
+  if (waiting_for_isb && instr.arm_metadata && champsim::aarch64::decode_order(instr.arm_opcode) == champsim::aarch64::ordering::instruction)
+    waiting_for_isb = false;
 
   // A branch has now resolved, out of program order. This is the structural
   // analogue of CBP6's execute-time update (cbp2025/lib/uarchsim.cc:352);
@@ -865,6 +882,37 @@ long O3_CPU::handle_memory_return()
   return progress;
 }
 
+namespace
+{
+void count_arm_retirement(cpu_stats& stats, const ooo_model_instr& instr, bool use_pa)
+{
+  stats.arm.increment(arm_event::instructions);
+  if (instr.explicit_asid)
+    stats.arm.increment(arm_event::explicit_asid);
+  for (const auto& access : instr.arm_memory.fragments) {
+    stats.arm.increment(access.io ? arm_event::mmio_fragments : (use_pa && access.physical) ? arm_event::physical_fragments : arm_event::fallback_fragments);
+  }
+  for (auto i = instr.source_memory.size() + instr.destination_memory.size(); i < instr.num_mem_ops(); ++i)
+    stats.arm.increment(arm_event::split_accesses);
+  if (instr.arm_metadata) {
+    stats.arm.increment(arm_event::opcode_records);
+    using champsim::aarch64::ordering;
+    switch (champsim::aarch64::decode_order(instr.arm_opcode)) {
+    case ordering::acquire: stats.arm.increment(arm_event::acquire); break;
+    case ordering::release: stats.arm.increment(arm_event::release); break;
+    case ordering::fence: stats.arm.increment(arm_event::dmb); break;
+    case ordering::sync: stats.arm.increment(arm_event::dsb); break;
+    case ordering::instruction: stats.arm.increment(arm_event::isb); break;
+    case ordering::exclusive_load: stats.arm.increment(arm_event::exclusive_load); break;
+    case ordering::exclusive_store: stats.arm.increment(arm_event::exclusive_store); break;
+    case ordering::atomic: stats.arm.increment(arm_event::atomic); break;
+    case ordering::clear: stats.arm.increment(arm_event::clrex); break;
+    case ordering::normal: break;
+    }
+  }
+}
+} // namespace
+
 long O3_CPU::retire_rob()
 {
   auto [retire_begin, retire_end] =
@@ -879,6 +927,8 @@ long O3_CPU::retire_rob()
   // commit register writes to backend RAT
   // and recycle the old physical registers
   for (auto rob_it = retire_begin; rob_it != retire_end; ++rob_it) {
+    if (rob_it->is_aarch64)
+      count_arm_retirement(sim_stats, *rob_it, use_trace_pa);
     for (auto dreg : rob_it->destination_registers) {
       reg_allocator.retire_dest_register(dreg);
     }

@@ -11,6 +11,9 @@ num_levels = 4
 # Each group has independent ports. Times are measured in core cycles.
 [ooo_cpu.cpu0.aarch64]
 enabled = true
+use_trace_pa = true
+ordering = true
+mmio_latency = 100
 pair_agu_cost = 2
 
 [ooo_cpu.cpu0.aarch64.integer]

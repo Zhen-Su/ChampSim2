@@ -232,6 +232,12 @@ std::vector<std::string> champsim::toml_printer::format(O3_CPU::stats_type stats
   }
   emit_table(lines, fmt::format("{}.mispredict", path), mispredicts);
   emit_table(lines, fmt::format("{}.executed", path), executed);
+  if (stats.arm.value_or(arm_event::instructions, 0) != 0) {
+    std::vector<entry> arm{};
+    for (std::size_t i = 0; i < arm_event_names.size(); ++i)
+      arm.emplace_back(arm_event_names.at(i), fmt::format("{}", stats.arm.value_or(static_cast<arm_event>(i), 0)));
+    emit_table(lines, fmt::format("{}.aarch64", path), arm);
+  }
 
   return lines;
 }
