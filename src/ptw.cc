@@ -82,12 +82,16 @@ auto PageTableWalker::handle_read(const request_type& handle_pkt, channel_type* 
     }
   }
 
+  // A physical page may host several smaller page tables. Overwriting the
+  // full page offset would lose the table's subpage index, including on a
+  // PSCL hit in a different address space.
+  const auto table_index_bits = static_cast<std::size_t>(champsim::lg2(vmem->pte_page_size.count()));
   champsim::address_slice walk_offset{
-      champsim::dynamic_extent{champsim::data::bits{LOG2_PAGE_SIZE}, champsim::data::bits{champsim::lg2(pte_entry::byte_multiple)}},
+      champsim::dynamic_extent{champsim::data::bits{champsim::lg2(pte_entry::byte_multiple)}, table_index_bits},
       vmem->get_offset(handle_pkt.address, offset_level)};
 
   mshr_type fwd_mshr{handle_pkt, walk_init.level};
-  fwd_mshr.address = champsim::address{champsim::splice(champsim::page_number{walk_init.ptw_addr}, champsim::page_offset{walk_offset})};
+  fwd_mshr.address = champsim::address{champsim::splice(walk_init.ptw_addr, walk_offset)};
   fwd_mshr.v_address = handle_pkt.address;
   if (handle_pkt.response_requested) {
     fwd_mshr.to_return = {&ul->returned};

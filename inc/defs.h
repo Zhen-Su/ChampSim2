@@ -20,10 +20,20 @@ namespace champsim::defs
 {
 // One binary per core count: multi-core development follows single-core
 // iteration, so this is deliberately not a runtime knob.
+#ifdef CHAMPSIM_CORE_COUNT
+inline constexpr std::size_t num_cpus = CHAMPSIM_CORE_COUNT;
+static_assert(num_cpus > 0 && num_cpus <= 255);
+#else
 inline constexpr std::size_t num_cpus = 1;
+#endif
 
 inline constexpr std::size_t block_size = 64;
+#ifdef CHAMPSIM_PAGE_SIZE
+inline constexpr std::size_t page_size = CHAMPSIM_PAGE_SIZE;
+static_assert(page_size == 4096 || page_size == 16384 || page_size == 65536);
+#else
 inline constexpr std::size_t page_size = 4096;
+#endif
 
 // The default heartbeat interval; sim.heartbeat_frequency and the
 // --heartbeat-frequency flag both override it at run time.

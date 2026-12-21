@@ -1,0 +1,157 @@
+#include <catch.hpp>
+
+#include "cache.h"
+#include "ooo_cpu.h"
+
+namespace
+{
+struct memory_core {
+  CACHE l1i{champsim::cache_builder{}.sets(1).ways(1)};
+  champsim::channel fetch;
+  champsim::channel bus{8, 8, 8, champsim::data::bits{6}, false};
+  O3_CPU core{champsim::core_builder{}.l1i(&l1i).fetch_queues(&fetch).data_queues(&bus).lq_size(16).sq_size(16).l1d_bandwidth(champsim::bandwidth::maximum_type{4})};
+
+  memory_core() { core.warmup = false; }
+
+  ooo_model_instr& enqueue(input_instr_v2 record)
+  {
+    core.ROB.emplace_back(0, record);
+    auto& instr = core.ROB.back();
+    instr.instr_id = core.ROB.size();
+    core.do_memory_scheduling(instr);
+    return instr;
+  }
+};
+
+input_instr_v2 arm_access(uint64_t va, uint64_t pa, uint8_t width, bool store = false)
+{
+  input_instr_v2 record{};
+  record.reserved[1] = champsim::TRACE_FEATURE_AARCH64 | champsim::TRACE_FEATURE_AARCH64_METADATA;
+  auto* metadata = record.source_memory_value[0] + champsim::TRACE_AARCH64_METADATA_OFFSET;
+  metadata[store ? 5 : 4] = 1;
+  if (store) {
+    record.destination_memory[0] = va;
+    record.destination_memory_pa[0] = pa;
+    record.destination_memory_size[0] = width;
+  } else {
+    record.source_memory[0] = va;
+    record.source_memory_pa[0] = pa;
+    record.source_memory_size[0] = width;
+  }
+  return record;
+}
+} // namespace
+
+TEST_CASE_METHOD(memory_core, "An A64 load crossing a line waits for both physical blocks")
+{
+  auto& load = enqueue(arm_access(0x1038, 0x3038, 16));
+  REQUIRE(load.num_loads() == 2);
+  REQUIRE(core.LQ[0]->width == 8);
+  REQUIRE(core.LQ[1]->width == 8);
+  REQUIRE(core.LQ[1]->virtual_address == champsim::address{0x1040});
+  for (auto& entry : core.LQ) {
+    if (entry) {
+      REQUIRE(core.execute_load(*entry));
+      entry->fetch_issued = true;
+    }
+  }
+  REQUIRE(bus.RQ.size() == 2);
+  CHECK_FALSE(bus.RQ[1].is_translated);
+  CHECK(bus.RQ[1].trace_pa_valid);
+  CHECK(bus.RQ[1].trace_pa == champsim::address{0x3040});
+  for (auto i : {1u, 0u}) {
+    auto req = bus.RQ[i];
+    req.address = req.trace_pa;
+    bus.returned.emplace_back(req);
+    core.handle_memory_return();
+    CHECK(load.completed_mem_ops == 2 - i);
+  }
+}
+
+TEST_CASE_METHOD(memory_core, "A64 page crossings never assume the second physical page is adjacent")
+{
+  const auto& store = enqueue(arm_access(0x1ff8, 0x3ff8, 16, true));
+  REQUIRE(store.num_stores() == 2);
+  REQUIRE(core.SQ.size() == 2);
+  CHECK(core.SQ[0].trace_pa_valid);
+  CHECK_FALSE(core.SQ[1].trace_pa_valid);
+  CHECK(core.SQ[1].virtual_address == champsim::address{0x2000});
+  CHECK(core.do_complete_store(core.SQ[1]));
+  CHECK_FALSE(bus.WQ.front().trace_pa_valid);
+}
+
+TEST_CASE_METHOD(memory_core, "A64 store forwarding requires complete coverage by the youngest overlapping store")
+{
+  enqueue(arm_access(0x1000, 0x3000, 8, true));
+  SECTION("Physical alias with a smaller, fully covered read") {
+    auto& load = enqueue(arm_access(0x9004, 0x3004, 4));
+    REQUIRE(core.LQ[0]->producer_id == 1);
+    core.do_finish_store(core.SQ[0]);
+    CHECK_FALSE(core.LQ[0].has_value());
+    CHECK(load.completed_mem_ops == 1);
+  }
+  SECTION("Younger partial store requires a cache access after data becomes ready") {
+    enqueue(arm_access(0x1004, 0x3004, 4, true));
+    auto& load = enqueue(arm_access(0x1000, 0x3000, 8));
+    REQUIRE(core.LQ[0]->producer_id == 2);
+    core.do_finish_store(core.SQ[0]);
+    core.do_finish_store(core.SQ[1]);
+    CHECK(load.completed_mem_ops == 0);
+    REQUIRE(core.LQ[0].has_value());
+    CHECK(core.LQ[0]->producer_id == std::numeric_limits<uint64_t>::max());
+  }
+  SECTION("Same address wider read cannot be satisfied") {
+    core.SQ.front().fetch_issued = true;
+    auto& load = enqueue(arm_access(0x1000, 0x3000, 16));
+    CHECK(load.completed_mem_ops == 0);
+    REQUIRE(core.LQ[0].has_value());
+    CHECK(core.LQ[0]->partial_overlap);
+  }
+  SECTION("An unrelated physical mapping never forwards") {
+    enqueue(arm_access(0x1000, 0x4000, 8));
+    CHECK(core.SQ.front().lq_depend_on_me.empty());
+  }
+}
+
+TEST_CASE_METHOD(memory_core, "A64 metadata preserves zero addresses, ASIDs, extra operands and device attributes")
+{
+  auto rec = arm_access(0, 0, 8);
+  rec.reserved[1] |= champsim::TRACE_FEATURE_ASID | champsim::TRACE_FEATURE_EXTRA_MEMORY;
+  auto* meta = rec.source_memory_value[0] + 16;
+  meta[0] = 0x42;
+  meta[3] = 0x31;
+  meta[10] = 0x34;
+  meta[11] = 0x12;
+  meta[12] = 0x10;
+  meta[28] = 8;
+  meta[29] = 5; // device write
+  auto& instr = enqueue(rec);
+  REQUIRE(instr.arm_opcode == 0x31000042u);
+  CHECK(instr.num_mem_ops() == 2);
+  REQUIRE(core.LQ[0].has_value());
+  CHECK(core.LQ[0]->trace_pa_valid);
+  CHECK(core.LQ[0]->trace_pa == champsim::address{});
+  CHECK((core.LQ[0]->asid == std::array<uint8_t, 2>{0x34, 0x12}));
+  REQUIRE(core.SQ.size() == 1);
+  CHECK(core.SQ[0].io);
+  CHECK(core.do_complete_store(core.SQ[0]));
+  CHECK(bus.WQ.empty());
+#if CHAMPSIM_TRACE_MEMORY_VALUES
+  CHECK(instr.source_memory_value[0][16] == 0);
+#endif
+}
+
+TEST_CASE_METHOD(memory_core, "A64 address spaces separate DIB entries and virtual store forwarding")
+{
+  core.use_trace_pa = false;
+  auto a = arm_access(0x2000, 0x3000, 4, true);
+  auto b = arm_access(0x2000, 0x3000, 4);
+  a.reserved[1] |= champsim::TRACE_FEATURE_ASID;
+  b.reserved[1] |= champsim::TRACE_FEATURE_ASID;
+  b.source_memory_value[0][26] = 1;
+  core.do_dib_update(enqueue(a));
+  auto& other = enqueue(b);
+  core.do_check_dib(other);
+  CHECK_FALSE(other.decoded);
+  CHECK(core.SQ[0].lq_depend_on_me.empty());
+}

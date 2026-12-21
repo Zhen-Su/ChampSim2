@@ -66,6 +66,11 @@ public:
 
 struct LSQ_ENTRY : champsim::program_ordered<LSQ_ENTRY> {
   champsim::address virtual_address{};
+  champsim::address trace_pa{};
+  uint8_t width = 1;
+  bool trace_pa_valid = false;
+  bool io = false;
+  bool partial_overlap = false;
   champsim::address ip{};
   champsim::chrono::clock::time_point ready_time{champsim::chrono::clock::time_point::max()};
 
@@ -104,11 +109,19 @@ public:
   stats_type roi_stats{}, sim_stats{};
 
   // instruction buffer
+  struct dib_entry {
+    champsim::address ip{};
+    std::array<uint8_t, 2> asid{};
+  };
   struct dib_shift {
     champsim::data::bits shamt;
-    auto operator()(champsim::address val) const { return val.slice_upper(shamt); }
+    auto operator()(const dib_entry& val) const { return val.ip.slice_upper(shamt); }
   };
-  using dib_type = champsim::lru_table<champsim::address, dib_shift, dib_shift>;
+  struct dib_tag {
+    champsim::data::bits shamt;
+    auto operator()(const dib_entry& val) const { return std::tuple{val.asid, val.ip.slice_upper(shamt)}; }
+  };
+  using dib_type = champsim::lru_table<dib_entry, dib_shift, dib_tag>;
   dib_type DIB;
 
   // reorder buffer, load/store queue, register file
@@ -120,6 +133,8 @@ public:
 
   std::vector<std::optional<LSQ_ENTRY>> LQ;
   std::deque<LSQ_ENTRY> SQ;
+  bool use_trace_pa = true;
+  unsigned mmio_latency = 100;
 
   // Constants
   const std::size_t IFETCH_BUFFER_SIZE, DISPATCH_BUFFER_SIZE, DECODE_BUFFER_SIZE, REGISTER_FILE_SIZE, ROB_SIZE, SQ_SIZE, DIB_HIT_BUFFER_SIZE;
@@ -206,7 +221,7 @@ public:
     virtual bool impl_predict_branch(champsim::address ip, champsim::address predicted_target, bool always_taken, uint8_t branch_type) = 0;
     virtual void impl_branch_predictor_final_stats() = 0;
     virtual void impl_branch_execute_resolve(uint64_t instr_id, champsim::address ip, champsim::address branch_target, bool taken, uint8_t branch_type) = 0;
-    virtual void impl_branch_decode_notify(uint64_t instr_id, uint8_t arch_dst_reg) = 0;
+    virtual void impl_branch_decode_notify(uint64_t instr_id, uint8_t arch_dst_reg, bool is_aarch64) = 0;
     virtual void impl_branch_execute_notify(uint64_t instr_id, bool has_value, uint64_t value) = 0;
   };
 
@@ -232,7 +247,7 @@ public:
     [[nodiscard]] bool impl_predict_branch(champsim::address ip, champsim::address predicted_target, bool always_taken, uint8_t branch_type) final;
     void impl_branch_predictor_final_stats() final;
     void impl_branch_execute_resolve(uint64_t instr_id, champsim::address ip, champsim::address branch_target, bool taken, uint8_t branch_type) final;
-    void impl_branch_decode_notify(uint64_t instr_id, uint8_t arch_dst_reg) final;
+    void impl_branch_decode_notify(uint64_t instr_id, uint8_t arch_dst_reg, bool is_aarch64) final;
     void impl_branch_execute_notify(uint64_t instr_id, bool has_value, uint64_t value) final;
   };
 
@@ -264,7 +279,7 @@ public:
   [[nodiscard]] bool impl_predict_branch(champsim::address ip, champsim::address predicted_target, bool always_taken, uint8_t branch_type) const;
   void impl_branch_predictor_final_stats() const;
   void impl_branch_execute_resolve(uint64_t instr_id, champsim::address ip, champsim::address branch_target, bool taken, uint8_t branch_type) const;
-  void impl_branch_decode_notify(uint64_t instr_id, uint8_t arch_dst_reg) const;
+  void impl_branch_decode_notify(uint64_t instr_id, uint8_t arch_dst_reg, bool is_aarch64 = false) const;
   void impl_branch_execute_notify(uint64_t instr_id, bool has_value, uint64_t value) const;
 
   void impl_initialize_btb() const;
@@ -329,11 +344,13 @@ void O3_CPU::branch_module_model<Bs...>::impl_branch_execute_resolve(uint64_t in
 }
 
 template <typename... Bs>
-void O3_CPU::branch_module_model<Bs...>::impl_branch_decode_notify(uint64_t instr_id, uint8_t arch_dst_reg)
+void O3_CPU::branch_module_model<Bs...>::impl_branch_decode_notify(uint64_t instr_id, uint8_t arch_dst_reg, bool is_aarch64)
 {
   auto process_one = [&](auto& b) {
     using namespace champsim::modules;
-    if constexpr (branch_predictor::has_decode_notify<decltype(b), uint64_t, uint8_t>) {
+    if constexpr (branch_predictor::has_decode_notify<decltype(b), uint64_t, uint8_t, bool>) {
+      b.branch_decode_notify(instr_id, arch_dst_reg, is_aarch64);
+    } else if constexpr (branch_predictor::has_decode_notify<decltype(b), uint64_t, uint8_t>) {
       b.branch_decode_notify(instr_id, arch_dst_reg);
     }
   };

@@ -155,11 +155,20 @@ champsim::bandwidth::maximum_type configured_bandwidth(const champsim::runtime_c
 champsim::data::bytes::rep configured_pte_page_size(const champsim::runtime_config& cfg)
 {
   constexpr std::string_view key = "vmem.pte_page_size";
-  const auto value = cfg.positive_value<champsim::data::bytes::rep>(key, 4096);
+  const auto value = cfg.positive_value<champsim::data::bytes::rep>(key, PAGE_SIZE);
   if (value <= 1024 || value > PAGE_SIZE || !champsim::is_power_of_2(value)) {
     throw std::runtime_error{"runtime config: vmem.pte_page_size must be a power of two greater than 1024 and no larger than PAGE_SIZE"};
   }
   return value;
+}
+
+std::size_t configured_levels(const champsim::runtime_config& cfg)
+{
+  const auto levels = cfg.positive_value<std::size_t>("vmem.num_levels", PAGE_SIZE == 65536 ? 3 : (PAGE_SIZE == 16384 ? 4 : 5));
+  const auto index_bits = champsim::lg2(static_cast<uint64_t>(configured_pte_page_size(cfg)) / 8);
+  if (levels > 5 || levels * index_bits + LOG2_PAGE_SIZE > 64)
+    throw std::runtime_error{"runtime config: vmem.num_levels exceeds the supported address width or five levels"};
+  return levels;
 }
 
 std::size_t configured_register_file_size(const champsim::runtime_config& cfg, const std::string& key)
@@ -247,7 +256,7 @@ champsim::static_environment::static_environment(const runtime_config& cfg)
         return made;
       }()),
       memory(make_memory_backend(cfg, {&channels.at(llc_to_dram_chan(defs::num_cpus))})),
-      vmem(champsim::data::bytes{configured_pte_page_size(cfg)}, cfg.value<std::size_t>("vmem.num_levels", 5),
+      vmem(champsim::data::bytes{configured_pte_page_size(cfg)}, configured_levels(cfg),
            time_quantum(cfg, memory->clocked_component().clock_period) * cfg.value<champsim::chrono::picoseconds::rep>("vmem.minor_fault_penalty", 200),
            memory->size(), randomization(cfg))
 {
@@ -474,6 +483,8 @@ champsim::static_environment::static_environment(const runtime_config& cfg)
                            .dib_hit_latency(cfg.value<unsigned>(key + ".dib.hit_latency", 1))
                            .dib_inorder_width(champsim::bandwidth::maximum_type{cfg.positive_value<long>(key + ".dib.inorder_width", 5)})
                            .dib_hit_buffer_size(cfg.positive_value<std::size_t>(key + ".dib.hit_buffer_size", 32)));
+    cores.back().use_trace_pa = cfg.value<bool>(key + ".aarch64.use_trace_pa", true);
+    cores.back().mmio_latency = cfg.value<unsigned>(key + ".aarch64.mmio_latency", 100);
   }
 
   select_modules(cfg);

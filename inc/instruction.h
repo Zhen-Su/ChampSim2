@@ -25,6 +25,7 @@
 #include <string_view>
 #include <vector>
 
+#include "aarch64_trace.h"
 #include "address.h"
 #include "champsim.h"
 #include "chrono.h"
@@ -101,6 +102,9 @@ struct ooo_model_instr : champsim::program_ordered<ooo_model_instr> {
 
   bool is_branch = false;
   bool is_aarch64 = false;
+  bool arm_metadata = false;
+  bool explicit_asid = false;
+  uint32_t arm_opcode = 0;
   bool branch_taken = false;
   bool branch_prediction = false;
   bool branch_mispredicted = false; // A branch can be mispredicted even if the direction prediction is correct when the predicted target is not correct
@@ -126,6 +130,7 @@ struct ooo_model_instr : champsim::program_ordered<ooo_model_instr> {
 
   std::vector<champsim::address> destination_memory = {};
   std::vector<champsim::address> source_memory = {};
+  champsim::aarch64::memory arm_memory{};
 
 #if CHAMPSIM_TRACE_MEMORY_VALUES
   // v2 trace payload. Zeroed when the instruction came from a v1 record.
@@ -144,6 +149,7 @@ struct ooo_model_instr : champsim::program_ordered<ooo_model_instr> {
 
   uint8_t privilege = 0;  // 0 = user, 1 = kernel
   uint8_t instr_type = 0; // 0 = int, 1 = fp, 2 = simd
+  bool arm_load_value_valid = false;
 #endif
 
   // these are indices of instructions in the ROB that depend on me
@@ -180,6 +186,20 @@ private:
       }
     }
 
+    if constexpr (champsim::is_detected_v<has_v2_payload, T>) {
+      if (is_aarch64) {
+        const champsim::aarch64::metadata meta{instr};
+        arm_metadata = meta.present();
+        arm_opcode = meta.opcode();
+        explicit_asid = arm_metadata && (meta.features & champsim::TRACE_FEATURE_ASID) != 0;
+        if (explicit_asid)
+          asid = {meta.bytes[10], meta.bytes[11]};
+        meta.collect(arm_memory, source_memory, instr.source_memory, instr.source_memory_size, instr.source_memory_pa, false);
+        arm_memory.loads = arm_memory.fragments.size();
+        meta.collect(arm_memory, destination_memory, instr.destination_memory, instr.destination_memory_size, instr.destination_memory_pa, true);
+      }
+    }
+
     // Extract the v2 payload in raw-slot order. Compacting here in the same
     // order keeps payload index i aligned with source_memory[i] /
     // destination_memory[i].
@@ -187,17 +207,29 @@ private:
     if constexpr (champsim::is_detected_v<has_v2_payload, T>) {
       std::size_t compacted = 0;
       for (std::size_t slot = 0; slot < NUM_INSTR_SOURCES; ++slot) {
-        if (instr.source_memory[slot] != 0) {
+        if (instr.source_memory[slot] != 0 || (arm_metadata && instr.source_memory_size[slot] != 0)) {
           source_memory_pa.at(compacted) = champsim::address{instr.source_memory_pa[slot]};
           source_memory_size.at(compacted) = instr.source_memory_size[slot];
-          std::copy(std::begin(instr.source_memory_value[slot]), std::end(instr.source_memory_value[slot]), std::begin(source_memory_value.at(compacted)));
+          const auto count = arm_metadata ? champsim::TRACE_AARCH64_METADATA_OFFSET : MAX_MEM_VALUE_SIZE;
+          std::copy_n(std::begin(instr.source_memory_value[slot]), count, std::begin(source_memory_value.at(compacted)));
+          if (arm_metadata && compacted == 0) {
+            // Only plain integer loads have an unambiguous result. A lone
+            // destination can instead be the base after a load into XZR.
+            const auto op = arm_opcode;
+            const auto rt = op & 31u;
+            const bool plain_load = (op & 0x3ec00000u) == 0x38400000u;
+            arm_load_value_valid = plain_load && rt != 31 && destination_registers.size() == 1 &&
+                                   destination_registers.front() == static_cast<int>(64 + rt) && source_memory.size() == 1 &&
+                                   instr.source_memory_size[slot] > 0 && instr.source_memory_size[slot] <= 8 &&
+                                   (champsim::aarch64::metadata{instr}.bytes[8] & (1u << slot)) != 0;
+          }
           ++compacted;
         }
       }
 
       compacted = 0;
       for (std::size_t slot = 0; slot < NUM_INSTR_DESTINATIONS; ++slot) {
-        if (instr.destination_memory[slot] != 0) {
+        if (instr.destination_memory[slot] != 0 || (arm_metadata && instr.destination_memory_size[slot] != 0)) {
           destination_memory_pa.at(compacted) = champsim::address{instr.destination_memory_pa[slot]};
           destination_memory_size.at(compacted) = instr.destination_memory_size[slot];
           std::copy(std::begin(instr.destination_memory_value[slot]), std::end(instr.destination_memory_value[slot]),
@@ -211,14 +243,14 @@ private:
     }
 #endif
 
-    for (auto address : instr.destination_memory) {
-      if (address != 0) {
-        destination_memory.push_back(champsim::address{address});
+    if (!is_aarch64) {
+      for (auto address : instr.destination_memory) {
+        if (address != 0)
+          destination_memory.push_back(champsim::address{address});
       }
-    }
-    for (auto address : instr.source_memory) {
-      if (address != 0) {
-        source_memory.push_back(champsim::address{address});
+      for (auto address : instr.source_memory) {
+        if (address != 0)
+          source_memory.push_back(champsim::address{address});
       }
     }
 
@@ -307,9 +339,13 @@ public:
   // A v2 record names every field the shared constructor reads, so classification
   // and operand extraction are identical to v1 by construction.
   ooo_model_instr(uint8_t cpu, const input_instr_v2& instr) : ooo_model_instr(instr, {cpu, cpu}) {}
-  ooo_model_instr(uint8_t /*cpu*/, const cloudsuite_instr& instr) : ooo_model_instr(instr, {instr.asid[0], instr.asid[1]}) {}
+  ooo_model_instr(uint8_t /*cpu*/, const cloudsuite_instr& instr) : ooo_model_instr(instr, {instr.asid[0], instr.asid[1]}) { explicit_asid = true; }
 
-  [[nodiscard]] std::size_t num_mem_ops() const { return std::size(destination_memory) + std::size(source_memory); }
+  [[nodiscard]] std::array<uint8_t, 2> memory_asid() const { return explicit_asid ? asid : std::array<uint8_t, 2>{0xff, 0xff}; }
+
+  [[nodiscard]] std::size_t num_loads() const { return arm_memory.fragments.empty() ? source_memory.size() : arm_memory.loads; }
+  [[nodiscard]] std::size_t num_stores() const { return arm_memory.fragments.empty() ? destination_memory.size() : arm_memory.fragments.size() - arm_memory.loads; }
+  [[nodiscard]] std::size_t num_mem_ops() const { return num_loads() + num_stores(); }
 };
 
 #endif

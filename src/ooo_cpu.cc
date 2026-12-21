@@ -206,7 +206,7 @@ long O3_CPU::check_dib()
 void O3_CPU::do_check_dib(ooo_model_instr& instr)
 {
   // Check DIB to see if we recently fetched this line
-  auto dib_result = DIB.check_hit(instr.ip);
+  auto dib_result = DIB.check_hit({instr.ip, instr.memory_asid()});
 
   // Every instruction is checked exactly once -- `dib_checked` below gates
   // re-entry -- so this is the only site that charges a DIB lookup, and the
@@ -246,7 +246,7 @@ long O3_CPU::fetch_instruction()
 
   // Find the chunk of instructions in the block
   auto no_match_ip = [](const auto& lhs, const auto& rhs) {
-    return champsim::block_number{lhs.ip} != champsim::block_number{rhs.ip};
+    return lhs.memory_asid() != rhs.memory_asid() || champsim::block_number{lhs.ip} != champsim::block_number{rhs.ip};
   };
 
   auto l1i_req_begin = std::find_if(std::begin(IFETCH_BUFFER), std::end(IFETCH_BUFFER), fetch_ready);
@@ -273,6 +273,8 @@ bool O3_CPU::do_fetch_instruction(std::deque<ooo_model_instr>::iterator begin, s
 {
   CacheBus::request_type fetch_packet;
   fetch_packet.v_address = begin->ip;
+  const auto asid = begin->memory_asid();
+  std::copy(asid.begin(), asid.end(), fetch_packet.asid);
   fetch_packet.instr_id = begin->instr_id;
   fetch_packet.ip = begin->ip;
 
@@ -372,13 +374,6 @@ long O3_CPU::decode_instruction()
   auto do_decode = [&, this](auto& db_entry) {
     this->do_dib_update(db_entry);
 
-    // Report each architectural destination register while the numbers are
-    // still architectural: do_scheduling() overwrites this vector with
-    // physical IDs, so by execute the original is gone.
-    for (auto dreg : db_entry.destination_registers) {
-      this->impl_branch_decode_notify(db_entry.instr_id, static_cast<uint8_t>(dreg));
-    }
-
     // Resume fetch
     if (db_entry.branch_mispredicted) {
       // These branches detect the misprediction at decode
@@ -409,13 +404,19 @@ long O3_CPU::decode_instruction()
 
   std::merge(dib_hit_buffer_begin, dib_hit_buffer_end, decode_buffer_begin, decode_buffer_end, std::back_inserter(DISPATCH_BUFFER),
              ooo_model_instr::program_order);
+  // Report architectural destinations from both paths in program order,
+  // before renaming replaces them with physical register numbers.
+  for (auto it = std::prev(DISPATCH_BUFFER.end(), progress); it != DISPATCH_BUFFER.end(); ++it) {
+    for (auto reg : it->destination_registers)
+      impl_branch_decode_notify(it->instr_id, static_cast<uint8_t>(reg), it->is_aarch64);
+  }
   DECODE_BUFFER.erase(decode_buffer_begin, decode_buffer_end);
   DIB_HIT_BUFFER.erase(dib_hit_buffer_begin, dib_hit_buffer_end);
 
   return progress;
 }
 
-void O3_CPU::do_dib_update(const ooo_model_instr& instr) { DIB.fill(instr.ip); }
+void O3_CPU::do_dib_update(const ooo_model_instr& instr) { DIB.fill({instr.ip, instr.memory_asid()}); }
 
 long O3_CPU::dispatch_instruction()
 {
@@ -425,8 +426,8 @@ long O3_CPU::dispatch_instruction()
   while (available_dispatch_bandwidth.has_remaining() && !std::empty(DISPATCH_BUFFER) && DISPATCH_BUFFER.front().ready_time <= current_time
          && std::size(ROB) != ROB_SIZE
          && ((std::size_t)std::count_if(std::begin(LQ), std::end(LQ), [](const auto& lq_entry) { return !lq_entry.has_value(); })
-             >= std::size(DISPATCH_BUFFER.front().source_memory))
-         && ((std::size(DISPATCH_BUFFER.front().destination_memory) + std::size(SQ)) <= SQ_SIZE)) {
+             >= DISPATCH_BUFFER.front().num_loads())
+         && ((DISPATCH_BUFFER.front().num_stores() + std::size(SQ)) <= SQ_SIZE)) {
     ROB.push_back(std::move(DISPATCH_BUFFER.front()));
     DISPATCH_BUFFER.pop_front();
     do_memory_scheduling(ROB.back());
@@ -435,6 +436,8 @@ long O3_CPU::dispatch_instruction()
     ROB.back().ready_time = current_time + (warmup ? champsim::chrono::clock::duration{} : SCHEDULING_LATENCY);
   }
 
+  if (!DISPATCH_BUFFER.empty() && (DISPATCH_BUFFER.front().num_loads() > LQ.size() || DISPATCH_BUFFER.front().num_stores() > SQ_SIZE))
+    throw std::runtime_error{"a single instruction exceeds the load/store queue capacity after splitting accesses"};
   return available_dispatch_bandwidth.amount_consumed();
 }
 
@@ -528,12 +531,14 @@ void O3_CPU::do_execution(ooo_model_instr& instr)
 {
   instr.executed = true;
   instr.ready_time = current_time + (warmup ? champsim::chrono::clock::duration{} : EXEC_LATENCY);
+  if (!warmup && std::any_of(instr.arm_memory.fragments.begin(), instr.arm_memory.fragments.end(), [](const auto& access) { return access.io; }))
+    instr.ready_time += mmio_latency * clock_period;
 
   // Mark LQ entries as ready to translate
   if (!std::empty(instr.source_memory)) {
     for (auto& lq_entry : LQ) {
       if (lq_entry.has_value() && lq_entry->instr_id == instr.instr_id) {
-        lq_entry->ready_time = current_time + (warmup ? champsim::chrono::clock::duration{} : EXEC_LATENCY);
+        lq_entry->ready_time = instr.ready_time;
       }
     }
   }
@@ -542,7 +547,7 @@ void O3_CPU::do_execution(ooo_model_instr& instr)
   if (!std::empty(instr.destination_memory)) {
     for (auto& sq_entry : SQ) {
       if (sq_entry.instr_id == instr.instr_id) {
-        sq_entry.ready_time = current_time + (warmup ? champsim::chrono::clock::duration{} : EXEC_LATENCY);
+        sq_entry.ready_time = instr.ready_time;
       }
     }
   }
@@ -554,20 +559,41 @@ void O3_CPU::do_execution(ooo_model_instr& instr)
 
 void O3_CPU::do_memory_scheduling(ooo_model_instr& instr)
 {
-  // load
-  for (auto& smem : instr.source_memory) {
+  const auto describe = [&](LSQ_ENTRY& entry, std::size_t i) {
+    if (!instr.arm_memory.fragments.empty()) {
+      const auto& fragment = instr.arm_memory.fragments.at(i);
+      entry.width = fragment.width;
+      entry.trace_pa = fragment.pa;
+      entry.trace_pa_valid = fragment.physical && use_trace_pa;
+      entry.io = fragment.io;
+    }
+  };
+  for (std::size_t index = 0; index < instr.num_loads(); ++index) {
+    const auto smem = instr.arm_memory.fragments.empty() ? instr.source_memory.at(index) : instr.arm_memory.fragments.at(index).va;
     auto q_entry = std::find_if_not(std::begin(LQ), std::end(LQ), [](const auto& lq_entry) { return lq_entry.has_value(); });
     CHAMPSIM_ASSERT(q_entry != std::end(LQ));
-    q_entry->emplace(smem, instr.instr_id, instr.ip, instr.asid); // add it to the load queue
+    q_entry->emplace(smem, instr.instr_id, instr.ip, instr.memory_asid()); // add it to the load queue
 
-    // Check for forwarding
-    auto sq_it = std::max_element(std::begin(SQ), std::end(SQ), [smem](const auto& lhs, const auto& rhs) {
-      return lhs.virtual_address != smem || (rhs.virtual_address == smem && LSQ_ENTRY::program_order(lhs, rhs));
-    });
-    if (sq_it != std::end(SQ) && sq_it->virtual_address == smem) {
+    auto& load = q_entry->value();
+    describe(load, index);
+    if (load.io)
+      continue;
+    // Stores become ready in FIFO order. Waiting for the youngest overlap
+    // also covers earlier ones. Only one fully covering store can bypass L1D.
+    for (auto sq_it = SQ.rbegin(); sq_it != SQ.rend(); ++sq_it) {
+      const bool physical = sq_it->trace_pa_valid && load.trace_pa_valid;
+      if (sq_it->io || (!physical && sq_it->asid != load.asid))
+        continue;
+      const auto a = (physical ? sq_it->trace_pa : sq_it->virtual_address).to<uint64_t>();
+      const auto b = (physical ? load.trace_pa : load.virtual_address).to<uint64_t>();
+      if (a <= b ? b - a >= sq_it->width : a - b >= load.width)
+        continue;
+      load.partial_overlap = a > b || b - a + load.width > sq_it->width;
       if (sq_it->fetch_issued) { // Store already executed
-        (*q_entry)->finish(instr);
-        q_entry->reset();
+        if (!load.partial_overlap) {
+          load.finish(instr);
+          q_entry->reset();
+        }
       } else {
         CHAMPSIM_ASSERT(sq_it->instr_id < instr.instr_id); // The found SQ entry is a prior store
         sq_it->lq_depend_on_me.emplace_back(*q_entry);     // Forward the load when the store finishes
@@ -577,12 +603,15 @@ void O3_CPU::do_memory_scheduling(ooo_model_instr& instr)
           fmt::print("[DISPATCH] {} instr_id: {} waits on: {}\n", __func__, instr.instr_id, sq_it->instr_id);
         }
       }
+      break;
     }
   }
 
-  // store
-  for (auto& dmem : instr.destination_memory) {
-    SQ.emplace_back(dmem, instr.instr_id, instr.ip, instr.asid); // add it to the store queue
+  for (std::size_t index = 0; index < instr.num_stores(); ++index) {
+    const auto slot = instr.num_loads() + index;
+    const auto dmem = instr.arm_memory.fragments.empty() ? instr.destination_memory.at(index) : instr.arm_memory.fragments.at(slot).va;
+    SQ.emplace_back(dmem, instr.instr_id, instr.ip, instr.memory_asid()); // add it to the store queue
+    describe(SQ.back(), slot);
   }
 
   if constexpr (champsim::debug_print) {
@@ -619,6 +648,12 @@ long O3_CPU::operate_lsq()
   for (auto& lq_entry : LQ) {
     if (load_bw.has_remaining() && lq_entry.has_value() && lq_entry->producer_id == std::numeric_limits<uint64_t>::max() && !lq_entry->fetch_issued
         && lq_entry->ready_time < current_time) {
+      if (lq_entry->io) {
+        lq_entry->finish(ROB.begin(), ROB.end());
+        lq_entry.reset();
+        load_bw.consume();
+        continue;
+      }
       auto success = execute_load(*lq_entry);
       if (success) {
         load_bw.consume();
@@ -643,15 +678,24 @@ void O3_CPU::do_finish_store(const LSQ_ENTRY& sq_entry)
     CHAMPSIM_ASSERT(dependent.has_value()); // LQ entry is still allocated
     CHAMPSIM_ASSERT(dependent->producer_id == sq_entry.instr_id);
 
-    dependent->finish(std::begin(ROB), std::end(ROB));
-    dependent.reset();
+    if (dependent->partial_overlap) {
+      dependent->producer_id = std::numeric_limits<uint64_t>::max();
+    } else {
+      dependent->finish(std::begin(ROB), std::end(ROB));
+      dependent.reset();
+    }
   }
 }
 
 bool O3_CPU::do_complete_store(const LSQ_ENTRY& sq_entry)
 {
+  if (sq_entry.io)
+    return true;
   CacheBus::request_type data_packet;
   data_packet.v_address = sq_entry.virtual_address;
+  data_packet.trace_pa = sq_entry.trace_pa;
+  data_packet.trace_pa_valid = sq_entry.trace_pa_valid;
+  std::copy(sq_entry.asid.begin(), sq_entry.asid.end(), data_packet.asid);
   data_packet.instr_id = sq_entry.instr_id;
   data_packet.ip = sq_entry.ip;
 
@@ -666,6 +710,9 @@ bool O3_CPU::execute_load(const LSQ_ENTRY& lq_entry)
 {
   CacheBus::request_type data_packet;
   data_packet.v_address = lq_entry.virtual_address;
+  data_packet.trace_pa = lq_entry.trace_pa;
+  data_packet.trace_pa_valid = lq_entry.trace_pa_valid;
+  std::copy(lq_entry.asid.begin(), lq_entry.asid.end(), data_packet.asid);
   data_packet.instr_id = lq_entry.instr_id;
   data_packet.ip = lq_entry.ip;
 
@@ -706,8 +753,9 @@ void O3_CPU::do_complete_execution(ooo_model_instr& instr)
     bool has_value = false;
     uint64_t value = 0;
 #if CHAMPSIM_TRACE_MEMORY_VALUES
-    if (std::size(instr.destination_registers) == 1 && !std::empty(instr.source_memory)) {
-      std::memcpy(&value, std::data(instr.source_memory_value.at(0)), sizeof(value));
+    if (std::size(instr.destination_registers) == 1 && !std::empty(instr.source_memory) && (!instr.is_aarch64 || instr.arm_load_value_valid)) {
+      const auto count = instr.is_aarch64 ? static_cast<std::size_t>(instr.source_memory_size[0]) : sizeof(value);
+      std::memcpy(&value, std::data(instr.source_memory_value.at(0)), count);
       has_value = true;
     }
 #endif
@@ -778,7 +826,13 @@ long O3_CPU::handle_memory_return()
   auto l1d_it = std::begin(L1D_bus.lower_level->returned);
   for (champsim::bandwidth l1d_bw{L1D_BANDWIDTH}; l1d_bw.has_remaining() && l1d_it != std::end(L1D_bus.lower_level->returned); l1d_bw.consume(), ++l1d_it) {
     for (auto& lq_entry : LQ) {
-      if (lq_entry.has_value() && lq_entry->fetch_issued && champsim::block_number{lq_entry->virtual_address} == champsim::block_number{l1d_it->v_address}) {
+      if (!lq_entry || !lq_entry->fetch_issued)
+        continue;
+      const bool matches = lq_entry->trace_pa_valid
+                               ? champsim::block_number{lq_entry->trace_pa} == champsim::block_number{l1d_it->address}
+                               : champsim::block_number{lq_entry->virtual_address} == champsim::block_number{l1d_it->v_address} &&
+                                     std::equal(lq_entry->asid.begin(), lq_entry->asid.end(), l1d_it->asid);
+      if (matches) {
         lq_entry->finish(std::begin(ROB), std::end(ROB));
         lq_entry.reset();
         ++progress;
@@ -829,9 +883,9 @@ void O3_CPU::impl_branch_execute_resolve(uint64_t instr_id, champsim::address ip
   branch_module_pimpl->impl_branch_execute_resolve(instr_id, ip, branch_target, taken, branch_type);
 }
 
-void O3_CPU::impl_branch_decode_notify(uint64_t instr_id, uint8_t arch_dst_reg) const
+void O3_CPU::impl_branch_decode_notify(uint64_t instr_id, uint8_t arch_dst_reg, bool is_aarch64) const
 {
-  branch_module_pimpl->impl_branch_decode_notify(instr_id, arch_dst_reg);
+  branch_module_pimpl->impl_branch_decode_notify(instr_id, arch_dst_reg, is_aarch64);
 }
 
 void O3_CPU::impl_branch_execute_notify(uint64_t instr_id, bool has_value, uint64_t value) const

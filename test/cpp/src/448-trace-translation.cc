@@ -122,7 +122,8 @@ TEST_CASE("TLB tags, outstanding misses and out-of-order responses distinguish b
 TEST_CASE("A page walk and its cached prefixes stay within the originating address space", "[trace-pa]")
 {
   const auto fixed = GENERATE(false, true);
-  VirtualMemory vmem{champsim::data::bytes{4096}, 4, champsim::chrono::nanoseconds{0}, champsim::data::bytes{1 << 24}};
+  const auto table_size = GENERATE(as<champsim::data::bytes::rep>{}, 2048, 4096);
+  VirtualMemory vmem{champsim::data::bytes{table_size}, 4, champsim::chrono::nanoseconds{0}, champsim::data::bytes{1 << 24}};
   channel upper, lower;
   auto builder = champsim::defaults::default_ptw;
   builder.upper_levels({&upper}).lower_level(&lower).virtual_memory(&vmem);
