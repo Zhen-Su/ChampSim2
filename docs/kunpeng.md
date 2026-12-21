@@ -34,6 +34,11 @@ guide, before adding the machine's cache geometry.
 
 ## Independent results
 
+For separate experiments with **memory placement**, use the optional
+[four-node NUMA overlay](numa.md). The comparisons below use the original
+single memory backend. Enabling the overlay also changes address placement
+and total memory capacity, so use the same topology for local and remote runs.
+
 Both holdouts used identical static ELF files on the guest and the
 physical CPU. Neither workload supplied fitting parameters. The first
 combines indexed lookups with dense FP updates. The second compresses eight

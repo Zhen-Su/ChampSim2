@@ -1,0 +1,7 @@
+# Optional latency overlay for configs/kunpeng.toml. See docs/numa.md.
+# Rows = requester node, columns = memory node. Additional RTT in ns.
+# One independent instance of the configured DRAM model per node.
+[numa]
+enabled = true
+nodes = 4
+extra_latency_ns = "0,20,108,133;24,0,132,156;110,128,0,25;130,154,21,0"

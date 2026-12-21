@@ -57,6 +57,7 @@ jobs:
           python3 -m unittest discover -s tracer/qemu/scripts/tests
           python3 -m unittest discover -s tools/autochamp
           python3 -m unittest discover -s tools/arm64-experiments
+          python3 -m unittest discover -s tools/numa
           aarch64-linux-gnu-gcc -std=c11 -O3 -Wall -Wextra -Werror -march=armv8-a -static \
             -no-pie tools/arm64-experiments/workload.c -o /tmp/query
           make -C tools/arm64-calibration CROSS_COMPILE=aarch64-linux-gnu- calibrate test
@@ -95,6 +96,7 @@ jobs:
       - name: Run the C++ regression suite
         run: |
           python3 -m unittest discover -s test/python -p test_trace_integrity.py
+          python3 -m unittest discover -s test/python -p test_numa_cli.py
           make -j3 test/bin/000-test-main
           # Trace tests create local files. Permission tests require a non-root user.
           work=$(mktemp -d)

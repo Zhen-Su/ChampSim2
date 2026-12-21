@@ -5,6 +5,11 @@ select simulator parameters and modules. There is no JSON configuration layer,
 and `config.sh` only discovers modules. The optional native DRAM backend reads its
 device configuration from an exported YAML file selected by TOML.
 
+For local versus remote memory experiments, add [kunpeng-numa.toml](kunpeng-numa.toml)
+after your CPU profile. The [NUMA guide](../docs/numa.md) covers CPU placement,
+first-touch, fixed, interleaved and contiguous page placement, per-node DRAM
+capacity, and link bandwidth limits.
+
 - One `--config` may be followed by more, and by `--set key=value`; sources
   apply strictly in command-line order, and the last definition of a key wins.
 - `bin/<executable> --knobs` lists every key that binary accepts with the

@@ -12,6 +12,7 @@ ChampSim2 用程序执行时记录的指令流（trace）模拟处理器微架�
 | 已经有 `.champsim2.zst` | [直接回放 v2 trace](#replay) |
 | 采集自己的 ARM64 程序 | [QEMU 采集与转换](#capture) |
 | 对比鲲鹏真机和模拟器 | [硬件校准与独立负载验证](#kunpeng) |
+| 比较本地、同插槽和跨插槽访存 | [NUMA 页放置、节点带宽与鲲鹏测量](docs/numa.md) |
 | 修改 CPU、缓存或预测器 | [架构图和代码入口](#architecture) · [选择配置方式](#configuration) |
 
 <a id="quickstart"></a>
@@ -177,7 +178,10 @@ flowchart TD
         PTW -->|读取页表项| C
     end
     L2 --> LLC["共享末级缓存 LLC"]
-    LLC --> MEM["内存控制器 · legacy 或 Ramulator 2"]
+    LLC -->|默认| MEM["单个内存后端，legacy 或 Ramulator 2"]
+    LLC -->|启用 NUMA 时| NUMA["按物理页路由，计算链路延迟与排队"]
+    NUMA --> M0["节点 0 内存控制器"]
+    NUMA --> M1["节点 1 至 N−1 内存控制器"]
 ```
 
 **一条加载指令如何影响 IPC？** 数据就绪前，依赖它的指令需要等待，其他就绪指令仍可执行。如果一次缓存未命中持续到这条加载指令到达重排序缓冲区（ROB）头部，后续指令的退休也会受阻。因此比较预取策略时，要同时看未命中数、周期数和 IPC。
@@ -185,6 +189,8 @@ flowchart TD
 **地址翻译如何参与计时？** 即使 trace 中有物理地址，模拟器仍计算 TLB 和页表遍历时序。有效的客体物理地址用于缓存访问，缺失时使用模拟映射。多核共享数据实验应使用同一次客体运行采集的各核 trace，避免让无关程序中的相同物理地址被误判为共享数据。
 
 **ARM64 能模拟到什么程度？** 目前支持常见 A64 指令的执行时序、访存排序和部分 SVE、SVE2、SME 寄存器依赖。多核模型可模拟共享物理行和部分失效行为。完整的 ARM 弱内存一致性、动态 TLB 失效和混合大页仍有[建模限制](docs/arm64.md)。
+
+**如何对比本地和远端内存？** 在 `--config configs/kunpeng.toml` 后加 `--config configs/kunpeng-numa.toml --set numa.memory_policy=fixed --set numa.fixed_node=2`，再把目标节点改成 0 做对照。单核默认在节点 0。两个实验都保留四个独立内存控制器，只有请求离开共享 LLC 才进入 NUMA 模型。详见[实测数据和适用范围](docs/numa.md)。
 
 | 想了解或修改的部分 | 从这里读代码 |
 | --- | --- |
@@ -289,6 +295,7 @@ bin/champsim --config configs/lnc.toml --config configs/ramulator2.toml --knobs
 | 每千条指令有几次分支预测错误？ | 同一核心下的 `mpki`，只统计分支预测错误 |
 | L1D 每千条指令有几次读缺失？ | `phase.simulation.roi.cache.cpu0_l1d.cpu0.load_miss × 1000 / instructions` |
 | ARM64 记录是否完整？ | 在核心的 `aarch64` 表检查 `opcode_records`、`user`、`kernel`、`unresolved_branches`、`physical_fragments` 和 `fallback_fragments` |
+| 访存去了哪个节点？ | 在 `phase.simulation.roi.numa` 下看 `local_requests`、`remote_requests` 和 `node0.to_node2` 等分路径统计 |
 
 统计文件可以作为下一次运行的 `--config` 输入，但还需指定相同的 trace、格式版本、预热量和测量窗口。比较两个配置时，先核对这些条件，再看 IPC 变化。
 
