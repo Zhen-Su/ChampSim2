@@ -32,6 +32,15 @@ DECLARE(fp);
 DECLARE(simd);
 DECLARE(load);
 DECLARE(pair);
+DECLARE(fp_multiply);
+DECLARE(fp_divide);
+DECLARE(fp_sqrt);
+DECLARE(fp_fma);
+DECLARE(simd_fp_add);
+DECLARE(simd_fp_multiply);
+DECLARE(simd_divide);
+DECLARE(simd_sqrt);
+DECLARE(simd_fma);
 
 static struct {
   const char *name;
@@ -40,7 +49,9 @@ static struct {
   uint64_t cycles[SAMPLES];
 } cases[] = {
 #define CASES(name) {#name, 1, name##_1, {0}}, {#name, CHAINS, name##_12, {0}}
-    CASES(integer), CASES(multiply), CASES(divide), CASES(fp), CASES(simd), CASES(load), CASES(pair)
+    CASES(integer), CASES(multiply), CASES(divide), CASES(fp), CASES(simd), CASES(load), CASES(pair),
+    CASES(fp_multiply), CASES(fp_divide), CASES(fp_sqrt), CASES(fp_fma),
+    CASES(simd_fp_add), CASES(simd_fp_multiply), CASES(simd_divide), CASES(simd_sqrt), CASES(simd_fma)
 };
 
 static int measure(int fd, kernel *run, uint64_t rounds, uint64_t *cycles)
