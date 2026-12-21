@@ -98,17 +98,54 @@ static uint8_t encoded_gpr(uint32_t field)
   return reg == 31 ? CS_REG_NONE : (uint8_t)(64 + reg);
 }
 
+/* Capstone 4 misses LSE instructions. Capstone 5 expands the operands but
+ * reports zero access flags for their data registers. Match only defined
+ * encodings. Acquire/release variants have identical GPR dependencies. */
+static bool decode_atomic(decoded_regs_t *o, uint32_t op)
+{
+  const uint32_t rs = (op >> 16) & 31u;
+  const uint32_t rt = op & 31u;
+  const bool cas = (op & 0x3fa07c00u) == 0x08a07c00u;
+  const bool casp = (op & 0xbfa07c00u) == 0x08207c00u;
+  if (cas || casp) {
+    /* Compare operands supply expected values and receive old memory.
+     * CASP encodes only the even register of each consecutive pair. */
+    if (casp && ((rs | rt) & 1u)) return false;
+    unsigned count = casp ? 2 : 1;
+    for (unsigned i = 0; i < count; ++i) {
+      add_src(o, encoded_gpr(rs + i));
+      add_dst(o, encoded_gpr(rs + i));
+    }
+    for (unsigned i = 0; i < count; ++i) add_src(o, encoded_gpr(rt + i));
+  } else if ((op & 0x3f200c00u) == 0x38200000u && ((op >> 12) & 15u) <= 8) {
+    /* LDADD/CLR/EOR/SET/SMAX/SMIN/UMAX/UMIN, their store aliases, SWP. */
+    add_src(o, encoded_gpr(rs));
+    add_dst(o, encoded_gpr(rt));
+  } else if ((op & 0x3ffffc00u) == 0x38bfc000u) {
+    add_dst(o, encoded_gpr(rt)); /* LDAPR, LDAPRB, LDAPRH (RCpc) */
+  } else {
+    return false;
+  }
+  const uint8_t base = encoded_gpr(op >> 5);
+  add_src(o, base ? base : CS_REG_SP);
+  return true;
+}
+
 /* Capstone's operand access flags vary across aliases and versions. CMP
  * can write its first input, ADDS can lose Rd, and SXTW/LSR can read the
  * old Rd. Use the common encoding of each family after Capstone validates
  * the instruction. This also covers CMN, NEGS, TST, BFI and BFXIL. */
-static bool decode_integer_aliases(decoded_regs_t *o, const uint8_t *bytes)
+static bool decode_integer_aliases(decoded_regs_t *o, uint32_t op)
 {
-  const uint32_t op = bytes[0] | ((uint32_t)bytes[1] << 8) |
-                      ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
   const uint8_t rd = encoded_gpr(op);
   const uint8_t rn = encoded_gpr(op >> 5);
   switch (op & 0x7f800000u) {
+    case 0x12800000u: /* MOVN */
+    case 0x52800000u: /* MOVZ */
+      /* Unlike MOVK these overwrite Rd, even with a shifted immediate.
+       * Capstone 4 marks all three as read-modify-write. */
+      add_dst(o, rd);
+      return true;
     case 0x33000000u: /* BFM merges into the previous Rd. */
       add_src(o, rd);
       /* fall through */
@@ -242,6 +279,13 @@ decoded_regs_t decode_aarch64(const uint8_t *bytes, uint8_t size)
     return o;
   }
 
+  const uint32_t op = bytes[0] | ((uint32_t)bytes[1] << 8) |
+                      ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+  if (decode_atomic(&o, op)) {
+    o.ok = true;
+    return o;
+  }
+
   cs_insn *insn = NULL;
   size_t n = cs_disasm(cs_handle, bytes, 4, 0x0, 1, &insn);
   if (n < 1) {
@@ -249,7 +293,7 @@ decoded_regs_t decode_aarch64(const uint8_t *bytes, uint8_t size)
     if (insn) cs_free(insn, n);
     return o;
   }
-  if (decode_integer_aliases(&o, bytes)) {
+  if (decode_integer_aliases(&o, op)) {
     o.ok = true;
     cs_free(insn, n);
     return o;

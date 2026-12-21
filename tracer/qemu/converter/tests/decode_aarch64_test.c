@@ -69,6 +69,12 @@ static const uint8_t LDn_src[]      = { 68, 69 };               /* base X4, incr
 static const uint8_t LD4_WB_dst[]   = { 96, 97, 98, 99, 68 };   /* V0..V3, X4 */
 static const uint8_t ST4_src[]      = { 96, 97, 98, 99, 68, 69 };
 
+static const uint8_t ATOMIC_BASE[]  = { 66 };                  /* X2 */
+static const uint8_t ATOMIC_DATA[]  = { 64, 66 };              /* X0, X2 */
+static const uint8_t ATOMIC_PAIR[]  = { 64, 65, 66 };          /* X0, X1, X2 */
+static const uint8_t CASP_src[]     = { 64, 65, 66, 67, 68 };  /* X0..X3, X4 */
+static const uint8_t EX_STATUS[]    = { 67 };                  /* W3 */
+
 static const uint8_t FADD_src[]     = { 97, 98 };               /* V1, V2 (S view) */
 static const uint8_t FADD_dst[]     = { 96 };                  /* V0 (S view) */
 
@@ -165,6 +171,66 @@ static const golden_row_t GOLDEN[] = {
     (const uint8_t[]){68}, 1, (const uint8_t[]){69}, 1 },
   { "BFI X5,X4,#32,#8",         {0x85,0x1c,0x60,0xb3}, 0, INSTR_TYPE_INT,
     (const uint8_t[]){69, 68}, 2, (const uint8_t[]){69}, 1 },
+  { "MOVZ X10,#1200",           {0x0a,0x96,0x80,0xd2}, 0, INSTR_TYPE_INT,
+    NULL, 0, (const uint8_t[]){74}, 1 },
+  { "MOVN W0,#7",               {0xe0,0x00,0x80,0x12}, 0, INSTR_TYPE_INT,
+    NULL, 0, (const uint8_t[]){64}, 1 },
+  { "MOVK X1,#1,LSL #16",       {0x21,0x00,0xa0,0xf2}, 0, INSTR_TYPE_INT,
+    (const uint8_t[]){65}, 1, (const uint8_t[]){65}, 1 },
+  /* Exclusives, ordered loads/stores and atomics never modify NZCV.
+   * Status is written by STXR/STXP even when the store fails. */
+  { "LDXR X0,[X2]",             {0x40,0x7c,0x5f,0xc8}, 0, INSTR_TYPE_INT,
+    ATOMIC_BASE, 1, (const uint8_t[]){64}, 1 },
+  { "STXR W3,X0,[X2]",          {0x40,0x7c,0x03,0xc8}, 0, INSTR_TYPE_INT,
+    ATOMIC_DATA, 2, EX_STATUS, 1 },
+  { "LDAXR W0,[X2]",            {0x40,0xfc,0x5f,0x88}, 0, INSTR_TYPE_INT,
+    ATOMIC_BASE, 1, (const uint8_t[]){64}, 1 },
+  { "STLXR W3,W0,[X2]",         {0x40,0xfc,0x03,0x88}, 0, INSTR_TYPE_INT,
+    ATOMIC_DATA, 2, EX_STATUS, 1 },
+  { "LDXP X0,X1,[X2]",          {0x40,0x04,0x7f,0xc8}, 0, INSTR_TYPE_INT,
+    ATOMIC_BASE, 1, (const uint8_t[]){64, 65}, 2 },
+  { "STXP W3,X0,X1,[X2]",       {0x40,0x04,0x23,0xc8}, 0, INSTR_TYPE_INT,
+    ATOMIC_PAIR, 3, EX_STATUS, 1 },
+  { "LDAXP W0,W1,[X2]",         {0x40,0x84,0x7f,0x88}, 0, INSTR_TYPE_INT,
+    ATOMIC_BASE, 1, (const uint8_t[]){64, 65}, 2 },
+  { "STLXP W3,W0,W1,[X2]",      {0x40,0x84,0x23,0x88}, 0, INSTR_TYPE_INT,
+    ATOMIC_PAIR, 3, EX_STATUS, 1 },
+  { "LDAR X0,[X2]",             {0x40,0xfc,0xdf,0xc8}, 0, INSTR_TYPE_INT,
+    ATOMIC_BASE, 1, (const uint8_t[]){64}, 1 },
+  { "STLR X0,[X2]",             {0x40,0xfc,0x9f,0xc8}, 0, INSTR_TYPE_INT,
+    ATOMIC_DATA, 2, NULL, 0 },
+  { "LDAPR X0,[X2]",            {0x40,0xc0,0xbf,0xf8}, 0, INSTR_TYPE_INT,
+    ATOMIC_BASE, 1, (const uint8_t[]){64}, 1 },
+  { "LDADD X0,X1,[X2]",         {0x41,0x00,0x20,0xf8}, 0, INSTR_TYPE_INT,
+    ATOMIC_DATA, 2, (const uint8_t[]){65}, 1 },
+  { "LDADDAL W0,W1,[X2]",       {0x41,0x00,0xe0,0xb8}, 0, INSTR_TYPE_INT,
+    ATOMIC_DATA, 2, (const uint8_t[]){65}, 1 },
+  { "STADD X0,[SP]",            {0xff,0x03,0x20,0xf8}, 0, INSTR_TYPE_INT,
+    (const uint8_t[]){64, 6}, 2, NULL, 0 },
+  { "LDUMAXALH W3,W4,[SP]",     {0xe4,0x63,0xe3,0x78}, 0, INSTR_TYPE_INT,
+    (const uint8_t[]){67, 6}, 2, (const uint8_t[]){68}, 1 },
+  { "SWP X0,X1,[X2]",           {0x41,0x80,0x20,0xf8}, 0, INSTR_TYPE_INT,
+    ATOMIC_DATA, 2, (const uint8_t[]){65}, 1 },
+  { "SWPAB W3,WZR,[X4]",        {0x9f,0x80,0xa3,0x38}, 0, INSTR_TYPE_INT,
+    (const uint8_t[]){67, 68}, 2, NULL, 0 },
+  { "CAS X0,X1,[X2]",           {0x41,0x7c,0xa0,0xc8}, 0, INSTR_TYPE_INT,
+    ATOMIC_PAIR, 3, (const uint8_t[]){64}, 1 },
+  { "CASAL W0,W1,[X2]",         {0x41,0xfc,0xe0,0x88}, 0, INSTR_TYPE_INT,
+    ATOMIC_PAIR, 3, (const uint8_t[]){64}, 1 },
+  { "CASP X0,X1,X2,X3,[X4]",    {0x82,0x7c,0x20,0x48}, 0, INSTR_TYPE_INT,
+    CASP_src, 5, (const uint8_t[]){64, 65}, 2 },
+  { "CASPAL W0,W1,W2,W3,[X4]",  {0x82,0xfc,0x60,0x08}, 0, INSTR_TYPE_INT,
+    CASP_src, 5, (const uint8_t[]){64, 65}, 2 },
+  { "CASPA X30,XZR,X2,X3,[SP]", {0xe2,0x7f,0x7e,0x48}, 0, INSTR_TYPE_INT,
+    (const uint8_t[]){94, 66, 67, 6}, 4, (const uint8_t[]){94}, 1 },
+  { "CLREX",                    {0x5f,0x3f,0x03,0xd5}, 0, INSTR_TYPE_INT,
+    NULL, 0, NULL, 0 },
+  { "DMB ISH",                  {0xbf,0x3b,0x03,0xd5}, 0, INSTR_TYPE_INT,
+    NULL, 0, NULL, 0 },
+  { "DSB SY",                   {0x9f,0x3f,0x03,0xd5}, 0, INSTR_TYPE_INT,
+    NULL, 0, NULL, 0 },
+  { "ISB",                      {0xdf,0x3f,0x03,0xd5}, 0, INSTR_TYPE_INT,
+    NULL, 0, NULL, 0 },
   { "LDR X0,[X1,X2]",           {0x20,0x68,0x62,0xf8}, 0, INSTR_TYPE_INT,
     LDR_src, 2, LDR_dst, 1 },
   { "STP X0,X1,[SP,#16]",       {0xe0,0x07,0x01,0xa9}, 0, INSTR_TYPE_INT,
@@ -293,6 +359,20 @@ int main(void)
     else        nfail++;
   }
 
-  printf("PASS %d/%d\n", npass, (int)NUM_GOLDEN);
-  return (nfail == 0 && npass == (int)NUM_GOLDEN) ? 0 : 1;
+  static const uint8_t invalid[][4] = {
+    {0x82,0x7c,0x21,0x48}, /* CASP with odd Rs */
+    {0x83,0x7c,0x20,0x48}, /* CASP with odd Rt */
+    {0x41,0x90,0x20,0xf8}, /* reserved atomic opcode */
+    {0x41,0xc0,0x20,0xf8}, /* outside the LDAPR encoding */
+  };
+  for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+    if (decode_aarch64(invalid[i], 4).ok) {
+      printf("FAIL [invalid atomic %zu]: unexpected successful decode\n", i);
+      ++nfail;
+    } else {
+      ++npass;
+    }
+  }
+  printf("PASS %d/%d\n", npass, npass + nfail);
+  return nfail != 0;
 }
