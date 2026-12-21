@@ -603,6 +603,8 @@ void O3_CPU::do_memory_scheduling(ooo_model_instr& instr)
 
     auto& load = q_entry->value();
     describe(load, index);
+    if (instr.is_aarch64)
+      load.load_token = static_cast<uint64_t>(std::distance(LQ.begin(), q_entry)) + 1;
     if (load.io)
       continue;
     // Stores become ready in FIFO order. Waiting for the youngest overlap
@@ -744,6 +746,8 @@ bool O3_CPU::execute_load(const LSQ_ENTRY& lq_entry)
   data_packet.trace_pa_valid = lq_entry.trace_pa_valid;
   std::copy(lq_entry.asid.begin(), lq_entry.asid.end(), data_packet.asid);
   data_packet.instr_id = lq_entry.instr_id;
+  if (lq_entry.load_token != 0)
+    data_packet.instr_depend_on_me.push_back(lq_entry.load_token);
   data_packet.ip = lq_entry.ip;
 
   if constexpr (champsim::debug_print) {
@@ -865,8 +869,11 @@ long O3_CPU::handle_memory_return()
     for (auto& lq_entry : LQ) {
       if (!lq_entry || !lq_entry->fetch_issued)
         continue;
-      const bool matches = lq_entry->trace_pa_valid
-                               ? champsim::block_number{lq_entry->trace_pa} == champsim::block_number{l1d_it->address}
+      // A physical alias might still be waiting for a translation or a
+      // retry after invalidation. Only the L1D response for this request
+      // (or its merged miss) can free its slot, even within one instruction.
+      const bool matches = lq_entry->load_token != 0
+                               ? std::binary_search(l1d_it->instr_depend_on_me.begin(), l1d_it->instr_depend_on_me.end(), lq_entry->load_token)
                                : champsim::block_number{lq_entry->virtual_address} == champsim::block_number{l1d_it->v_address} &&
                                      std::equal(lq_entry->asid.begin(), lq_entry->asid.end(), l1d_it->asid);
       if (matches) {

@@ -68,6 +68,40 @@ TEST_CASE_METHOD(memory_core, "An A64 load crossing a line waits for both physic
   }
 }
 
+TEST_CASE_METHOD(memory_core, "Only A64 fragments included in a physical alias response finish")
+{
+  auto raw = arm_access(0x1000, 0x3000, 8);
+  raw.source_memory[1] = 0x2000;
+  raw.source_memory_pa[1] = 0x3000;
+  raw.source_memory_size[1] = 8;
+  raw.source_memory_value[0][20] = 3;
+  auto& first = enqueue(raw);
+  auto& retry = enqueue(arm_access(0x4000, 0x3000, 8));
+  for (auto& entry : core.LQ) {
+    if (entry) {
+      REQUIRE(core.execute_load(*entry));
+      entry->fetch_issued = true;
+    }
+  }
+  REQUIRE(bus.RQ.size() == 3);
+  auto respond = [&](std::size_t index, bool merged) {
+    auto req = bus.RQ.at(index);
+    req.address = req.trace_pa;
+    if (merged)
+      req.instr_depend_on_me.push_back(bus.RQ[2].instr_depend_on_me.at(0));
+    bus.returned.emplace_back(req);
+    core.handle_memory_return();
+  };
+  respond(0, false);
+  CHECK(first.completed_mem_ops == 1);
+  CHECK(retry.completed_mem_ops == 0);
+  REQUIRE(core.LQ[1].has_value());
+  REQUIRE(core.LQ[2].has_value());
+  respond(1, true);
+  CHECK(first.completed_mem_ops == 2);
+  CHECK(retry.completed_mem_ops == 1);
+}
+
 TEST_CASE_METHOD(memory_core, "A64 page crossings never assume the second physical page is adjacent")
 {
   const auto& store = enqueue(arm_access(0x1ff8, 0x3ff8, 16, true));

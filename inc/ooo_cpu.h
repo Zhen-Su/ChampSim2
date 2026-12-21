@@ -80,6 +80,9 @@ struct LSQ_ENTRY : champsim::program_ordered<LSQ_ENTRY> {
   std::array<uint8_t, 2> asid = {std::numeric_limits<uint8_t>::max(), std::numeric_limits<uint8_t>::max()};
   bool fetch_issued = false;
 
+  // One-based LQ slot while an AArch64 fragment is outstanding. L1D
+  // preserves the set of tokens of the requests it actually coalesced.
+  uint64_t load_token = 0;
   uint64_t producer_id = std::numeric_limits<uint64_t>::max();
   std::vector<std::reference_wrapper<std::optional<LSQ_ENTRY>>> lq_depend_on_me{};
 
