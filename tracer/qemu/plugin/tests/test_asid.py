@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import tempfile
 
@@ -67,7 +68,27 @@ def verify(base, expected):
         assert int.from_bytes(record[154:156], "little") == asid
 
 
+def check_launcher(root):
+    kit = PLUGIN.parent.parent / "scripts/capture-kit/configure_tracer.sh"
+    guest = root / "guest.txt"
+    guest.write_text("ARCH=aarch64\n")
+    for option in ("off", "on", "invalid"):
+        directory = root / f"launcher {option}"
+        env = dict(os.environ, QEMU=shutil.which(QEMU) or QEMU, PLUGIN=str(PLUGIN),
+                   CAPTURE_ASID=option, VCPUS="0", ROTATE="0", LIMIT="1000")
+        result = subprocess.run(["bash", kit, guest, directory], env=env, capture_output=True, text=True)
+        if option == "invalid":
+            assert result.returncode and "CAPTURE_ASID" in result.stderr
+            continue
+        assert result.returncode == 0, result.stderr
+        assert f"CAPTURE_ASID={option}" in (directory / "trace_metadata.txt").read_text().splitlines()
+        launcher = directory / "run_trace.sh"
+        subprocess.run(["bash", "-n", launcher], check=True)
+        assert ("capture_asid=on" in launcher.read_text()) == (option == "on")
+
+
 def run(root):
+    check_launcher(root)
     subprocess.run([CC, "-nostdlib", "-static", "-no-pie", "-Wl,-Ttext=0x40080000",
                     "-Wl,--build-id=none", "-x", "assembler", "-", "-o", root / "switch"],
                    check=True, input=PROGRAM, text=True)

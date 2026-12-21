@@ -105,6 +105,7 @@ values may contain sensitive guest data. Keep traces and metadata private.
 | `VCPUS` | `0` | vCPU ID or inclusive range, e.g. `0-3`. IDs are 0–15 and must fit `SMP`. |
 | `LIMIT` | `1000000000` | Instructions recorded per vCPU. Zero allows unlimited capture. |
 | `ROTATE` | `100000000` | Instructions per file per vCPU. Zero creates one file per vCPU. |
+| `CAPTURE_ASID` | `off` | Set to `on` when generating the launcher to write an [ASID map](#optional-address-space-ids) per nonempty chunk. |
 | `SMP`, `MEM` | `4`, `4G` | Guest resources set when invoking the generated launcher. |
 
 To start at boot instead, attach the plugin directly to your existing
