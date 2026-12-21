@@ -89,12 +89,14 @@ for this test. Use `make -C tracer/qemu clean` to remove build artifacts.
      -append 'console=ttyAMA0 root=/dev/vda rw' -nic none
    ```
 
-4. Start your workload inside the guest. At the desired point, run the
+4. For the default host trigger, start your workload inside the guest. At the desired point, run the
    exact `touch .../trace_start` command printed by the launcher in another
    **host** terminal. The plugin polls every 10 million instructions across
    selected vCPUs. It records all activity on those vCPUs, including kernel
    and unrelated processes. The limit stops recording. Shut down QEMU
-   cleanly to finish the last zstd frame before conversion.
+   cleanly to finish the last zstd frame before conversion. To start at a
+   specific guest instruction, use [guest ROI markers](#guest-roi-markers)
+   instead of this step.
 
 The launcher saves `trace_metadata.txt` and refuses to overwrite previous
 runs. Use a fresh directory without commas for each run. Captured memory
@@ -104,8 +106,11 @@ values may contain sensitive guest data. Keep traces and metadata private.
 | --- | --- | --- |
 | `VCPUS` | `0` | vCPU ID or inclusive range, e.g. `0-3`. IDs are 0–15 and must fit `SMP`. |
 | `LIMIT` | `1000000000` | Instructions recorded per vCPU. Zero allows unlimited capture. |
-| `ROTATE` | `100000000` | Instructions per file per vCPU. Zero creates one file per vCPU. |
+| `ROTATE` | `100000000` | Maximum instructions per file per vCPU. Zero disables size-based rotation. |
 | `CAPTURE_ASID` | `off` | Set to `on` when generating the launcher to write an [ASID map](#optional-address-space-ids) per nonempty chunk. |
+| `ROI` | unset | `markers` or `START:STOP` guest virtual PCs in hexadecimal. Replaces the host trigger. |
+| `EL` | unset | `0` for user instructions, `1` for kernel, `all` to keep both and read PSTATE. |
+| `ASID_FILTER` | unset | `roi` selects the ASID at the first guest marker. A decimal value selects a fixed ASID. Both enable ASID maps. |
 | `SMP`, `MEM` | `4`, `4G` | Guest resources set when invoking the generated launcher. |
 
 To start at boot instead, attach the plugin directly to your existing
@@ -115,6 +120,69 @@ and this argument (no trigger file).
 ```bash
 -plugin "$PWD/tracer/qemu/plugin/champsim_tracer.so,outdir=$out,vcpus=0,limit=20000000,arch=aarch64"
 ```
+
+### Guest ROI markers
+
+For one region of interest (ROI), include
+[`champsim_roi.h`](scripts/capture-kit/champsim_roi.h) in the guest
+workload and surround the measured section with these calls.
+
+```c
+#include "champsim_roi.h"
+
+void workload(void)
+{
+    CHAMPSIM_ROI_BEGIN();
+    measured_work();
+    CHAMPSIM_ROI_END();
+}
+```
+
+The header works in C, C++ and preprocessed AArch64 assembly. Its
+`orr xzr, xzr, xzr, lsl #42` and `#43` markers have no architectural
+effect. Check the optimized disassembly for compiler motion around
+register-only work. For an existing binary, use the loaded guest virtual
+addresses of two distinct, aligned boundary instructions, for example
+`ROI=0x40080040:0x40080070`. Account for address randomization.
+
+Run step 2 above with these settings, then boot the guest as in step 3.
+Save the launcher stderr in `"$out/qemu.log"` for batch validation. Within
+the guest, pin the marked workload to the selected vCPU, for example with
+`taskset -c 0 ./workload`. No host trigger file is needed.
+
+```bash
+out=$(mktemp -d "$HOME/arm64-roi.XXXXXXXX")
+VCPUS=0 ROI=markers EL=0 ASID_FILTER=roi ROTATE=0 \
+  bash tracer/qemu/scripts/capture-kit/configure_tracer.sh guest_config.txt "$out"
+```
+
+For direct plugin use the equivalent arguments are
+`vcpus=0,roi=markers,el=0,asid_filter=roi,rotate=0`. Each vCPU captures
+one interval after the first matching start and before the next matching
+stop. Both boundary instructions are excluded. Use the markers once per
+vCPU. A fixed ASID also scopes the start marker. The selected ASID scopes
+the stop marker. The EL selector applies to the interior, so a user
+program can delimit a kernel-only capture. ASIDs can be shared or reused
+and cannot uniquely identify a process or thread.
+
+Supplying any of `roi=`, `el=` or `asid_filter=` enables actual EL0/EL1
+classification via PSTATE. Check the plugin's per-vCPU user, kernel and
+filtered counts. These options require AArch64 EL0/EL1 execution during
+capture and cannot be combined with profiling or periodic sampling.
+Check for `ROI complete` before using the result. A missing start,
+migration or a limit reached before the stop can leave an incomplete
+capture even if QEMU exits normally.
+
+Filters close the current file at each excluded interval. The next match
+starts a new chunk even with `rotate=0`. This keeps the converter from
+inferring a branch across a gap. Manifest offsets include skipped
+instructions and begin at zero just after the start marker. A workload
+with frequent system calls can produce many short chunks. Choose
+`ROI=markers EL=all CAPTURE_ASID=on` without `ASID_FILTER` for one
+continuous stream that includes context switches and kernel activity.
+
+Run `make -C tracer/qemu/plugin test-roi` for guest tests of the marker
+and PC boundaries, ASID changes, an SVC handler, rotation and the launcher.
 
 ## Inspect, convert and simulate
 
@@ -126,10 +194,45 @@ tracer/qemu/converter/raw2champsim "$out/trace_vcpu0.raw.zst"
 bin/champsim --trace-version 2 -w 1000 -i 10000 -- "$out/trace_vcpu0.champsim2.zst"
 ```
 
-`raw2champsim [-v] [-n COUNT] [--asid-map PATH] input.raw.zst [output.champsim2.zst]`
+`raw2champsim [-v] [-n COUNT] [--asid-map PATH] [--page-map PATH] [--page-size BYTES] input.raw.zst [output.champsim2.zst]`
 also accepts uncompressed `.raw` files. Use `-n` for a prefix or `-v` for
 more frequent progress. A successful conversion replaces an existing
 regular output file. Failed conversions leave that file intact.
+
+### Convert a capture directory
+
+After QEMU has exited, this command converts a completed capture with
+one or more vCPUs. Choose a fresh output directory whose parent exists.
+
+```bash
+python3 tracer/qemu/scripts/convert_run.py "$out" -o "$out/converted"
+```
+
+The script checks plugin errors, memory-event drops, ROI completion and
+per-vCPU totals in `qemu.log`, `capture.log` or `plugin.log` (first
+available). Pass `--log PATH` for another location. When no log is
+available, a warning identifies the missing checks. Save plugin stderr
+when invoking QEMU, for example by adding `2>"$out/qemu.log"` to the
+launcher command.
+
+The converter keeps each file separate. For chunked captures it requires
+the per-vCPU manifests and checks file names, compressed sizes, order,
+non-overlap and instruction counts. It attaches matching `.asid` files
+automatically. Use `--require-asid` if all maps could be missing and
+there is no launcher metadata or log. Decode failures stop the batch by
+default. Use `--allow-decode-failures` only after inspecting their impact.
+
+All conversions must succeed before the directory is published.
+`manifest.json` reports each input and output, SHA-256 digests, user and
+kernel counts, unresolved branches, mapping coverage and decode failures. Each stream has a converter
+log. Check the written count against the simulation window before replay.
+Never concatenate separated chunks. A chunk producing no records fails
+conversion. To apply the same [static guest map](#static-guest-ram-map)
+to every segment, add `--page-map PATH --page-size BYTES`.
+
+With the converter built, run
+`python3 -m unittest discover -s tracer/qemu/scripts/tests` to check
+batch handling with small synthetic inputs.
 
 ### Optional address-space IDs
 
@@ -182,14 +285,47 @@ Without a map the converter leaves the ASID feature unset. An explicit
 ASID of zero is valid. Each rotated file starts at index 0. The converter
 validates the whole map even when converting only a prefix with `-n`.
 
+### Static guest RAM map
+
+An optional map supplies guest physical addresses for instruction fetches,
+missing RAM mappings and the second page of a crossing data access. Use a
+trusted snapshot valid throughout the converted interval. Each line
+contains four integers in decimal or `0x` hexadecimal order.
+
+```text
+# ASID  guest-VA    guest-PA    byte-count
+65535   0x40000000  0x40000000  0x08000000
+```
+
+This identity mapping is for a bare-metal guest using 128 MiB of RAM at
+`0x40000000` with the MMU disabled and no explicit ASID map. Use the
+actual addresses and ASIDs for your workload. A missing ASID map selects
+65535. For example, after saving the above as `bare.txt`, run
+
+```bash
+tracer/qemu/converter/raw2champsim --page-map bare.txt --page-size 4096 \
+  "$out/trace_vcpu0.raw.zst" "$out/mapped.champsim2.zst"
+```
+
+Use the same page size as the guest and simulator build. Supported values
+are 4096 (default), 16384 and 65536. Align both addresses and the positive
+size to that granule. Ranges for the same ASID must not overlap. The
+converter rejects conflicts with captured RAM addresses or MMIO. If
+addresses change between chunks, convert each separately with its own
+snapshot. Do not apply a single snapshot across remappings or ASID reuse.
+
 ### Rotated traces
 
 With rotation enabled, use the per-vCPU manifest to identify completed
 files such as `trace_vcpu0_c00000.raw.zst`. Convert each chunk separately.
-Each starts with its own CSTF header. A conditional or other branch at the
-end of a chunk has no successor to determine its direction, so the converter
-reports and omits that record. Check **Written instructions**, **Decode
-failures** and **Mem op overflows** before using a trace for experiments.
+Each starts with its own CSTF header. The converter keeps terminal branches
+for dependency replay. Direct unconditional branches have a known target
+encoded in the instruction. **Unresolved branches** counts records with
+an unobservable direction or target, excluded from predictor training.
+This includes a trailing conditional branch and ambiguous transitions
+detected using privilege, ASID or the expected target. This check cannot
+identify all exceptions within the same EL and ASID. Check **Written
+instructions**, **Decode failures** and **Mem op overflows** as well.
 
 ### Updating older AArch64 traces
 
@@ -229,6 +365,7 @@ The converter sets these feature bits in `reserved[1]` as applicable.
 | `0x10` | A64 opcode and memory masks in bytes 144–191. |
 | `0x20` | A 16-bit ASID is present in the metadata. |
 | `0x40` | The metadata contains up to five additional memory accesses. |
+| `0x80` | Branch boundary information, mapped fetch PA or second-page PAs are present. |
 
 The QEMU plugin captures at most 16 bytes per value. With bit `0x10` set,
 the remaining 48 bytes of `source_memory_value[0]` carry metadata even for
@@ -244,6 +381,10 @@ record. Integers are little-endian.
 | 152–153 | Captured value valid masks, first reads then writes. |
 | 154–155 | Optional ASID. |
 | 156–173, 174–191, 220–237, 238–255, 284–301 | Extra accesses in callback order, two per source value tail. Each contains VA (8 bytes), PA (8), width (1) and flags (1). Flag bits `0x01`, `0x02`, `0x04` mean write, valid RAM PA and MMIO. Unused slots are zero. |
+| 336 | With feature `0x80`, flag bits `0x01`, `0x02`, `0x04` mark an unresolved branch, saved branch target and mapped instruction PA respectively. |
+| 337–338, 339 | Second-page valid mask and page shift (12, 14 or 16). Slots 0–3 denote reads, 4–5 writes, 6–10 extra accesses. |
+| 344–351, 352–359 | Mapped instruction PA and saved branch target. |
+| 400–447, 464–503 | Second-page PA per slot, six in the first destination value tail and five in the second. |
 
 Each mask bit corresponds to the original slot in that direction. These
 bits distinguish valid zero addresses and values from missing data.
@@ -273,8 +414,8 @@ record layout but ignore the new bits and dependencies.
   plugin log for drops before conversion.
 - The plugin captures guest virtual addresses, available guest physical
   addresses and values up to 16 bytes. Invalid and MMIO physical addresses
-  map to zero. Privilege is estimated from the PC, so bare-metal results
-  do not indicate the actual exception level.
+  map to zero. Without `el=`, `roi=` or `asid_filter=`, privilege is
+  estimated from the PC. Use `el=all` for exact EL0/EL1 labels on bare metal.
 - A Linux exception entry can execute `BL`, replace `X30` and use `RET`
   to jump to a kernel vector. This can trigger the simulator's BTB warning
   about returning below a call address. Compare the raw PCs with the

@@ -37,6 +37,9 @@ arch=auto,capture_pa=on,values=on \
  *   #                              addresses via qemu_plugin_get_hwaddr)
  *   #   capture_asid=on|off|1|0   (default: off, AArch64 EL0/EL1 only,
  *   #                              emits .asid maps for raw2champsim)
+ *   #   roi=markers|START:STOP    (guest marker instructions or hex PCs)
+ *   #   el=0|1|all                (read PSTATE instead of guessing from PC)
+ *   #   asid_filter=roi|ID        (decimal ASID or latch at ROI start)
  *   #   values=on|off|1|0         (default: on — capture memory values,
  *   #                              gated at VALUE_API_CAP bytes)
  *
@@ -269,6 +272,11 @@ typedef struct
 
     /* Statistics */
     uint64_t insn_count;
+    uint64_t user_insns;
+    uint64_t filtered_insns;
+    bool roi_started;
+    bool roi_ended;
+    uint16_t roi_asid;
     uint64_t mem_op_count;
     uint64_t values_captured;
     uint64_t bytes_uncompressed;
@@ -285,6 +293,7 @@ typedef struct
     uint64_t chunk_raw_at_open;
     uint64_t chunk_mem_at_open;
     uint64_t chunk_values_at_open;
+    uint64_t chunk_user_at_open;
     FILE *manifest_fp;
 
     /* Periodic sampling — inert while sample_len==0 */
@@ -320,11 +329,36 @@ static bool profile_mode = false;      /* count only, write nothing */
 static _Atomic uint64_t profile_total_insns = 0;
 static _Atomic uint64_t profile_user_insns  = 0;
 
-/* Chunked output is used by BOTH rotation and sampling: each sampling window
- * is emitted as its own chunk, reusing the rotate= naming and manifest. */
+/* One guest-delimited interval per vCPU. The register-only ORR marker
+ * writes XZR and has no effect on memory or flags. See champsim_roi.h. */
+static enum { ROI_NONE, ROI_MARKERS, ROI_PC } roi_mode = ROI_NONE;
+static uint64_t roi_start_pc, roi_stop_pc;
+static bool exact_el = false;
+static int filter_el = -1;
+static int filter_asid = -1;
+static bool latch_asid = false;
+
+static bool filtering(void)
+{
+    return filter_el >= 0 || filter_asid >= 0 || latch_asid;
+}
+
+static bool roi_boundary(const InsnMeta *meta, bool start)
+{
+    if (meta->size != 4)
+        return false;
+    if (roi_mode == ROI_PC)
+        return meta->vaddr == (start ? roi_start_pc : roi_stop_pc);
+    uint32_t word;
+    memcpy(&word, meta->bytes, sizeof(word));
+    /* ORR XZR, XZR, XZR, LSL #42 / #43 */
+    return word == (start ? UINT32_C(0xaa1fabff) : UINT32_C(0xaa1fafff));
+}
+
+/* Rotation, sampling and context filtering share one manifest format. */
 static bool chunking_active(void)
 {
-    return rotate_interval > 0 || sample_len > 0;
+    return rotate_interval > 0 || sample_len > 0 || filtering();
 }
 static char output_dir[4096] = ".";
 static qemu_plugin_id_t plugin_id;
@@ -558,6 +592,7 @@ static void finalize_pending_insn(VcpuState *vs)
         return;
 
     vs->insn_count++;
+    vs->user_insns += !vs->pending_privilege;
     vs->chunk_insn_count++;
     vs->mem_op_count += vs->pending_num_mem_ops;
 }
@@ -654,7 +689,9 @@ static void asid_vcpu_init(qemu_plugin_id_t id, unsigned int index)
         else if (!g_ascii_strcasecmp(reg.name, "cpsr")) a->pstate = reg.handle;
     }
     g_array_free(regs, TRUE);
-    if (!a->ttbr[0] || !a->ttbr[1] || !a->tcr || !a->pstate)
+    if (!a->pstate)
+        output_error(vs, "reading the exception level", "QEMU must expose CPSR");
+    else if (capture_asid && (!a->ttbr[0] || !a->ttbr[1] || !a->tcr))
         output_error(vs, "capturing ASID", "QEMU must expose TTBR0_EL1, TTBR1_EL1, TCR_EL1 and CPSR");
     if (!a->scratch)
         a->scratch = g_byte_array_sized_new(8);
@@ -670,30 +707,45 @@ static bool read_asid_register(AsidState *a, struct qemu_plugin_register *reg,
     return true;
 }
 
-/* At the entry to a captured instruction, chunk_insn_count is precisely
- * its zero-based index. An MSR changes the next instruction's context. */
-static bool record_asid(VcpuState *vs)
+/* Read once per instruction even when both filtering and exporting ASIDs.
+ * An MSR changes the next instruction's context. */
+static bool read_context(VcpuState *vs, uint8_t *el, uint16_t *asid)
 {
     AsidState *a = &vs->asid;
     uint32_t pstate;
     uint64_t tcr, ttbr;
-    if (!a->scratch || !read_asid_register(a, a->pstate, &pstate, sizeof(pstate)) ||
-        !read_asid_register(a, a->tcr, &tcr, sizeof(tcr)) ||
+    if (!a->scratch || !read_asid_register(a, a->pstate, &pstate, sizeof(pstate)))
+    {
+        output_error(vs, "reading the exception level", "cannot read AArch64 PSTATE");
+        return false;
+    }
+    if (pstate & 0x18) /* nRW or EL[1]: AArch32, EL2 or EL3 */
+    {
+        output_error(vs, "reading the exception level", "requires AArch64 EL0/EL1 execution");
+        return false;
+    }
+    if (exact_el)
+        *el = (pstate >> 2) & 1;
+    if (!capture_asid)
+        return true;
+    if (!read_asid_register(a, a->tcr, &tcr, sizeof(tcr)) ||
         !read_asid_register(a, a->ttbr[(tcr >> 22) & 1], &ttbr, sizeof(ttbr)))
     {
         output_error(vs, "capturing ASID", "cannot read AArch64 register state");
         return false;
     }
-    if (pstate & 0x18) /* nRW or EL[1]: AArch32, EL2 or EL3 */
-    {
-        output_error(vs, "capturing ASID", "requires AArch64 EL0/EL1 execution");
-        return false;
-    }
 
     /* TCR_EL1.A1 selects the TTBR above. AS selects 8 or 16 bits. */
-    uint16_t asid = (uint16_t)(ttbr >> 48);
+    *asid = (uint16_t)(ttbr >> 48);
     if (!(tcr & (UINT64_C(1) << 36)))
-        asid &= 0xff;
+        *asid &= 0xff;
+    return true;
+}
+
+/* chunk_insn_count is the zero-based index of the incoming instruction. */
+static bool record_asid(VcpuState *vs, uint16_t asid)
+{
+    AsidState *a = &vs->asid;
     if (vs->chunk_insn_count && asid == a->previous)
         return true;
 
@@ -782,18 +834,19 @@ static bool open_chunk(VcpuState *vs)
 
     /* Per-chunk bookkeeping (open_chunk is the single owner). */
     vs->chunk_insn_count    = 0;
-    /* With sampling, insn_count (captured) is not the position in the
+    /* With sampling or filters, insn_count (captured) is not the position in the
      * execution stream. stream_insns has already been incremented for the
      * instruction that is about to become this chunk's first record, so step
      * back one to name it. At install time stream_insns is 0 and chunk 0
      * legitimately starts at 0. */
-    vs->chunk_start_insn    = (sample_len > 0)
+    vs->chunk_start_insn    = (sample_len > 0 || filtering())
                                   ? (vs->stream_insns ? vs->stream_insns - 1 : 0)
                                   : vs->insn_count;
     vs->chunk_bytes_at_open = vs->bytes_compressed;
     vs->chunk_raw_at_open = vs->bytes_uncompressed;
     vs->chunk_mem_at_open = vs->mem_op_count;
     vs->chunk_values_at_open = vs->values_captured;
+    vs->chunk_user_at_open = vs->user_insns;
 
     /* Write the 16-byte v3 header into the zstd stream. */
     uint32_t magic = TRACE_FORMAT_MAGIC;
@@ -816,7 +869,7 @@ static bool open_chunk(VcpuState *vs)
 
 static void close_chunk(VcpuState *vs)
 {
-    /* A sample gap already closed the preceding window. Exit may revisit it. */
+    /* A previous gap or ROI boundary may already have closed this chunk. */
     if (!vs->outfile)
         return;
 
@@ -833,9 +886,7 @@ static void close_chunk(VcpuState *vs)
         vs->cctx = NULL;
     }
 
-    /* Manifest line: only when rotating, a manifest is open, and this
-     * chunk actually received instructions (suppresses the empty chunk 0
-     * when the trigger never fires). */
+    /* Suppress empty manifest entries when no instructions were captured. */
     if (!vs->output_failed && vs->manifest_fp && vs->chunk_insn_count > 0)
     {
         uint64_t comp = vs->bytes_compressed - vs->chunk_bytes_at_open;
@@ -862,6 +913,7 @@ static void close_chunk(VcpuState *vs)
         vs->bytes_uncompressed = vs->chunk_raw_at_open;
         vs->mem_op_count = vs->chunk_mem_at_open;
         vs->values_captured = vs->chunk_values_at_open;
+        vs->user_insns = vs->chunk_user_at_open;
     }
     vs->chunk_insn_count = 0;
 }
@@ -869,6 +921,44 @@ static void close_chunk(VcpuState *vs)
 /* ================================================================
  * Plugin callbacks
  * ================================================================ */
+
+/* Invoked after committing the previous instruction and its memory events.
+ * Each gap closes the stream. Starting a new file on the next match keeps
+ * raw2champsim from inferring a branch target across discarded execution. */
+static bool in_scope(VcpuState *vs, const InsnMeta *meta, uint8_t el, uint16_t asid)
+{
+    /* User code can delimit a kernel-only capture. The EL selector
+     * applies to the contents, while ASID also scopes both markers. */
+    const bool same_asid = (filter_asid < 0 || filter_asid == asid) &&
+                           (!latch_asid || !vs->roi_started || vs->roi_asid == asid);
+    if (roi_mode != ROI_NONE && !vs->roi_started)
+    {
+        /* Only a start boundary can reach this point while waiting. */
+        if (!same_asid)
+            return false;
+        vs->roi_started = true;
+        vs->roi_asid = asid;
+        vs->stream_insns = 0;
+        return false;
+    }
+    if (same_asid && roi_mode != ROI_NONE && roi_boundary(meta, false))
+    {
+        close_chunk(vs);
+        vs->roi_ended = !vs->output_failed;
+        return false;
+    }
+    if (!same_asid || (filter_el >= 0 && filter_el != el))
+    {
+        vs->filtered_insns++;
+        if (vs->outfile)
+        {
+            close_chunk(vs);
+            vs->chunk_index++;
+        }
+        return false;
+    }
+    return true;
+}
 
 static void insn_exec_cb(unsigned int vcpu_index, void *userdata)
 {
@@ -908,10 +998,14 @@ static void insn_exec_cb(unsigned int vcpu_index, void *userdata)
 
     VcpuState *vs = &vcpu_state[vcpu_index];
 
-    if (vs->limit_reached || vs->output_failed)
+    if (vs->limit_reached || vs->output_failed || vs->roi_ended)
     {
         return;
     }
+
+    InsnMeta *meta = (InsnMeta *)userdata;
+    if (roi_mode != ROI_NONE && !vs->roi_started && !roi_boundary(meta, true))
+        return;
 
     vs->stream_insns++;
 
@@ -1031,12 +1125,23 @@ static void insn_exec_cb(unsigned int vcpu_index, void *userdata)
         }
     }
 
+    uint8_t privilege = (meta->vaddr >= kernel_addr_thresh);
+    uint16_t asid = 0;
     if (insn_limit > 0 && vs->insn_count >= insn_limit)
     {
         vs->limit_reached = true;
-        flush_buffer(vs);
+        /* A stop immediately after the final retained record is an exact fit. */
+        if (roi_mode != ROI_NONE && roi_boundary(meta, false) &&
+            read_context(vs, &privilege, &asid))
+            in_scope(vs, meta, privilege, asid);
+        close_chunk(vs);
         return;
     }
+
+    if ((exact_el || capture_asid) && !read_context(vs, &privilege, &asid))
+        return;
+    if (exact_el && !in_scope(vs, meta, privilege, asid))
+        return;
 
     if (rotate_interval > 0 && vs->chunk_insn_count >= rotate_interval)
     {
@@ -1044,22 +1149,22 @@ static void insn_exec_cb(unsigned int vcpu_index, void *userdata)
         if (vs->output_failed)
             return;
         vs->chunk_index++;
-        if (!open_chunk(vs))
-        {
-            vs->limit_reached = true;   /* fail safe: stop this vCPU, keep prior chunks */
-            return;
-        }
     }
 
-    if (capture_asid && !record_asid(vs))
+    /* Open lazily on the first retained instruction after a marker or gap. */
+    if (!vs->outfile && !open_chunk(vs))
+    {
+        vs->output_failed = true;
         return;
-    InsnMeta *meta = (InsnMeta *)userdata;
+    }
+    if (capture_asid && !record_asid(vs, asid))
+        return;
 
     vs->has_pending = true;
     vs->pending_ip = meta->vaddr;
     vs->pending_insn_size = meta->size;
     memcpy(vs->pending_insn_bytes, meta->bytes, meta->size);
-    vs->pending_privilege = (meta->vaddr >= kernel_addr_thresh) ? 1 : 0;
+    vs->pending_privilege = privilege;
     vs->pending_num_mem_ops = 0;
 }
 
@@ -1169,7 +1274,7 @@ static void tb_trans_cb(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
         qemu_plugin_insn_data(insn, meta->bytes, meta->size);
 
         qemu_plugin_register_vcpu_insn_exec_cb(
-            insn, insn_exec_cb, capture_asid ? QEMU_PLUGIN_CB_R_REGS : QEMU_PLUGIN_CB_NO_REGS, meta);
+            insn, insn_exec_cb, (capture_asid || exact_el) ? QEMU_PLUGIN_CB_R_REGS : QEMU_PLUGIN_CB_NO_REGS, meta);
 
         qemu_plugin_register_vcpu_mem_cb(
             insn, mem_cb, QEMU_PLUGIN_CB_NO_REGS, QEMU_PLUGIN_MEM_RW, NULL);
@@ -1222,6 +1327,28 @@ static bool parse_onoff(const char *val, bool *out)
     if (!strcmp(val, "on") || !strcmp(val, "1"))  { *out = true;  return true; }
     if (!strcmp(val, "off") || !strcmp(val, "0")) { *out = false; return true; }
     return false;
+}
+
+static bool parse_roi(const char *value)
+{
+    if (strcmp(value, "markers") == 0)
+    {
+        roi_mode = ROI_MARKERS;
+        return true;
+    }
+
+    char *end;
+    errno = 0;
+    if (!g_ascii_isxdigit(*value))
+        return false;
+    roi_start_pc = g_ascii_strtoull(value, &end, 16);
+    if (errno || *end != ':' || !g_ascii_isxdigit(end[1]))
+        return false;
+    roi_stop_pc = g_ascii_strtoull(end + 1, &end, 16);
+    if (errno || *end || roi_start_pc == roi_stop_pc || ((roi_start_pc | roi_stop_pc) & 3))
+        return false;
+    roi_mode = ROI_PC;
+    return true;
 }
 
 static bool parse_args(int argc, char **argv)
@@ -1288,6 +1415,45 @@ static bool parse_args(int argc, char **argv)
                 return false;
             }
         }
+        else if (g_str_has_prefix(arg, "roi="))
+        {
+            if (roi_mode != ROI_NONE || !parse_roi(arg + 4))
+            {
+                fprintf(stderr, "[%s] roi= expects markers or two distinct aligned hex PCs START:STOP\n", PLUGIN_NAME);
+                return false;
+            }
+        }
+        else if (g_str_has_prefix(arg, "el="))
+        {
+            const char *value = arg + 3;
+            if (!strcmp(value, "0")) filter_el = 0;
+            else if (!strcmp(value, "1")) filter_el = 1;
+            else if (!strcmp(value, "all")) filter_el = -1;
+            else
+            {
+                fprintf(stderr, "[%s] el= expects 0, 1 or all\n", PLUGIN_NAME);
+                return false;
+            }
+            exact_el = true;
+        }
+        else if (g_str_has_prefix(arg, "asid_filter="))
+        {
+            const char *value = arg + 12;
+            if (!strcmp(value, "roi"))
+                latch_asid = true;
+            else
+            {
+                char *end;
+                errno = 0;
+                uint64_t asid = g_ascii_strtoull(value, &end, 10);
+                if (!g_ascii_isdigit(*value) || errno || *end || asid > UINT16_MAX)
+                {
+                    fprintf(stderr, "[%s] asid_filter= expects roi or a decimal ASID (0-65535)\n", PLUGIN_NAME);
+                    return false;
+                }
+                filter_asid = (int)asid;
+            }
+        }
         else if (g_str_has_prefix(arg, "values="))
         {
             if (!parse_onoff(arg + 7, &capture_values))
@@ -1339,6 +1505,7 @@ static bool parse_args(int argc, char **argv)
                             "[,outdir=<path>][,vcpus=<range>][,limit=<N>]"
                             "[,trigger=<host-file>][,arch=auto|x86_64|aarch64]"
                             "[,capture_pa=on|off][,capture_asid=on|off][,values=on|off]"
+                            "[,roi=markers|START:STOP][,el=all|0|1][,asid_filter=roi|ID]"
                             "[,rotate=<N>]"
                             "[,sample_len=<N>][,sample_gap=<M>]"
                             "[,sample_count=<K>][,sample_clock=user|all]"
@@ -1346,6 +1513,22 @@ static bool parse_args(int argc, char **argv)
                     PLUGIN_NAME);
             return false;
         }
+    }
+
+    if ((roi_mode != ROI_NONE && use_trigger) ||
+        (latch_asid && (roi_mode == ROI_NONE || filter_asid >= 0)))
+    {
+        fprintf(stderr, "[%s] roi= replaces trigger=. asid_filter=roi requires a guest ROI and no fixed ASID\n", PLUGIN_NAME);
+        return false;
+    }
+    if (latch_asid || filter_asid >= 0)
+        capture_asid = true;
+    if (roi_mode != ROI_NONE || filtering())
+        exact_el = true;
+    if (exact_el && sample_len)
+    {
+        fprintf(stderr, "[%s] roi=, el= and asid_filter= cannot be combined with periodic sampling\n", PLUGIN_NAME);
+        return false;
     }
 
     /* Both features emit chunk files and a manifest; running them together
@@ -1455,6 +1638,17 @@ static void plugin_atexit(qemu_plugin_id_t id, void *userdata)
         }
         fprintf(stderr, "\n");
 
+        fprintf(stderr, "[%s] vCPU %d: %" PRIu64 " user, %" PRIu64 " kernel (%s), %" PRIu64 " filtered out\n",
+                PLUGIN_NAME, i, vs->user_insns, vs->insn_count - vs->user_insns,
+                exact_el ? "PSTATE" : "PC estimate", vs->filtered_insns);
+        if (roi_mode != ROI_NONE)
+        {
+            if (!vs->roi_started || !vs->roi_ended)
+                fprintf(stderr, "[%s] WARNING: vCPU %d ROI %s\n", PLUGIN_NAME, i,
+                        vs->roi_started ? "incomplete (stop not reached)" : "never started");
+            else
+                fprintf(stderr, "[%s] vCPU %d ROI complete\n", PLUGIN_NAME, i);
+        }
         total_insns += vs->insn_count;
         total_mem += vs->mem_op_count;
         total_values += vs->values_captured;
@@ -1561,9 +1755,9 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
         return -1;
     }
 
-    if (capture_asid && (profile_mode || trace_arch != TRACE_ARCH_AARCH64 || detected != TRACE_ARCH_AARCH64))
+    if ((capture_asid || exact_el) && (profile_mode || trace_arch != TRACE_ARCH_AARCH64 || detected != TRACE_ARCH_AARCH64))
     {
-        fprintf(stderr, "[%s] ERROR: capture_asid requires AArch64 system tracing without profile mode\n", PLUGIN_NAME);
+        fprintf(stderr, "[%s] ERROR: context or ROI capture requires AArch64 system tracing without profile mode\n", PLUGIN_NAME);
         return -1;
     }
 
@@ -1607,9 +1801,11 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
         fprintf(stderr, "[%s] Rotation: every %" PRIu64 " insns/vCPU "
                         "(trace_vcpu<V>_c<K>.raw.zst + manifest)\n",
                 PLUGIN_NAME, rotate_interval);
-    else
+    else if (!filtering())
         fprintf(stderr, "[%s] Rotation: off (single file per vCPU)\n",
                 PLUGIN_NAME);
+    if (filtering())
+        fprintf(stderr, "[%s] Filtering: one or more chunks per contiguous run\n", PLUGIN_NAME);
     if (sample_len > 0)
     {
         if (sample_count > 0)
@@ -1650,18 +1846,19 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
                 PLUGIN_NAME);
         fprintf(stderr, "[%s]     touch %s\n", PLUGIN_NAME, trigger_file);
     }
+    else if (roi_mode != ROI_NONE)
+    {
+        fprintf(stderr, "[%s] Trigger: first guest %s pair on each vCPU\n", PLUGIN_NAME,
+                roi_mode == ROI_MARKERS ? "marker" : "PC");
+    }
     else
     {
         fprintf(stderr, "[%s] Trigger: immediate (no trigger file)\n",
                 PLUGIN_NAME);
     }
 
-    /* Initialize per-vCPU state.
-     *
-     * Skipped entirely in profile mode: open_chunk() runs HERE, before any
-     * instruction callback, so returning early from insn_exec_cb() is too late
-     * to stop an (empty) trace file from being created. A profile pass must
-     * leave no artifacts. */
+    /* Prepare per-vCPU buffers. Filtered and ROI captures defer file creation
+     * until the first match. A profile pass must leave no artifacts. */
     for (int i = 0; i < MAX_VCPUS && !profile_mode; i++)
     {
         if (!trace_vcpu[i])
@@ -1691,7 +1888,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
                     fprintf(vs->manifest_fp,
                             "# vcpu %d %s manifest: "
                             "chunk file start_insn insn_count comp_bytes\n", i,
-                            sample_len > 0 ? "sampling" : "rotation") < 0 ||
+                            filtering() ? "filtered" : sample_len > 0 ? "sampling" : "rotation") < 0 ||
                     fflush(vs->manifest_fp) != 0 || ferror(vs->manifest_fp))
                 {
                     output_error(vs, "writing manifest header", strerror(errno));
@@ -1707,7 +1904,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
             }
         }
 
-        if (!open_chunk(vs))
+        if (roi_mode == ROI_NONE && !filtering() && !open_chunk(vs))
         {
             return -1;
         }
@@ -1717,9 +1914,10 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
     }
 
     /* Register callbacks */
-    if (capture_asid)
+    if (capture_asid || exact_el)
     {
-        fprintf(stderr, "[%s] ASID capture: AArch64 EL0/EL1, one .asid map per nonempty chunk\n", PLUGIN_NAME);
+        if (capture_asid)
+            fprintf(stderr, "[%s] ASID capture: AArch64 EL0/EL1, one .asid map per nonempty chunk\n", PLUGIN_NAME);
         qemu_plugin_register_vcpu_init_cb(id, asid_vcpu_init);
     }
     qemu_plugin_register_flush_cb(id, free_tb_metadata);
@@ -1732,7 +1930,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
                         "waiting for: touch %s\n",
                 PLUGIN_NAME, trigger_file);
     }
-    else
+    else if (roi_mode == ROI_NONE)
     {
         fprintf(stderr, "[%s] Initialized. Tracing begins on first insn exec.\n",
                 PLUGIN_NAME);
