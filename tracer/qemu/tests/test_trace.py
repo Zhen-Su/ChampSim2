@@ -107,7 +107,8 @@ class Conversion(unittest.TestCase):
             data = subprocess.check_output(["zstd", "-dc", dst])
             for i, asid in enumerate([0, 4660, 4660, 65535, 65535]):
                 rec = data[i * 512:(i + 1) * 512]
-                self.assertEqual(rec[121], 0x37)
+                self.assertEqual(rec[121], 0xb7 if i in (0, 4) else 0x37)
+                self.assertEqual(rec[336], {0: 1, 4: 2}.get(i, 0))
                 self.assertEqual(rec[154:156], pack("<H", asid))
             original = mapping.read_bytes()
             same = subprocess.run([*command[:-1], mapping], capture_output=True)
@@ -134,7 +135,42 @@ class Conversion(unittest.TestCase):
             # At a real file boundary the same branch has no known direction.
             src.write_bytes(RAW[:-16])
             subprocess.run([CONVERT, src, dst], check=True, capture_output=True)
-            self.assertEqual(subprocess.check_output(["zstd", "-dc", dst]), data[:3 * 512])
+            cut = subprocess.check_output(["zstd", "-dc", dst])
+            self.assertEqual(len(cut), len(data))
+            self.assertEqual(cut[:3 * 512], data[:3 * 512])
+            self.assertEqual(cut[3 * 512 + 336], 1)
+            self.assertEqual(data[3 * 512 + 336], 2)
+            self.assertEqual(data[3 * 512 + 352:3 * 512 + 360], pack("<Q", 0x1020))
+
+    def test_interrupt_at_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "in.raw", Path(tmp) / "out.zst"
+            for opcode, target, flags in [(0xB4000102, 0, 1), (0x17ffffff, 0xffc, 2),
+                                           (0xD65F03C0, 0, 1), (0xD4000001, 0, 0)]:
+                src.write_bytes(HEADER + insn(0x1000, opcode) + insn(0xffff80000000, 0xd503201f, kernel=True))
+                subprocess.run([CONVERT, src, dst], check=True, capture_output=True)
+                data = subprocess.check_output(["zstd", "-dc", dst])
+                self.assertEqual(data[336], flags)
+                self.assertEqual(data[352:360], pack("<Q", target))
+
+    def test_static_page_map(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst, mapping = [Path(tmp) / s for s in ("in.raw", "out.zst", "pages")]
+            access = pack("<QQBB", 0x2ff8, 0x7ff8, 16, 4)
+            src.write_bytes(HEADER + insn(0x1020, 0xA9400440, access))
+            command = [CONVERT, "--page-map", mapping, src, dst]
+            mapping.write_text("65535 0x3000 0 4096\n65535 0x1000 0x6000 8192\n")
+            subprocess.run(command, check=True, capture_output=True)
+            data = subprocess.check_output(["zstd", "-dc", dst])
+            self.assertEqual(data[336:340], bytes([4, 1, 0, 12]))
+            self.assertEqual(data[344:352], pack("<Q", 0x6020))
+            self.assertEqual(data[400:408], pack("<Q", 0))
+            for m in ["", "abc", "0 1 0 4096", "1 0 0 0", "2 0 0 8192\n2 4096 0 4096",
+                      "65535 8192 0 4096", "1 0 0xfffffffffffff000 8192"]:
+                mapping.write_text(m)
+                dst.write_bytes(b"keep")
+                self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+                self.assertEqual(dst.read_bytes(), b"keep")
 
     def test_invalid_input_preserves_output(self):
         compressed = subprocess.check_output(["zstd", "-qc"], input=RAW)

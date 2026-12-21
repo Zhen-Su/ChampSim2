@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 #include "address.h"
@@ -85,6 +86,31 @@ struct metadata {
   [[nodiscard]] bool present() const { return (features & TRACE_FEATURE_AARCH64_METADATA) != 0; }
   [[nodiscard]] uint32_t opcode() const { return present() ? static_cast<uint32_t>(little_endian(bytes, 4)) : 0; }
 
+  // Source value 3 has no extra operands in its tail. Context fields
+  // indicate which branch, fetch and continuation addresses are known.
+  [[nodiscard]] const unsigned char* context() const
+  {
+    if (!present() || !(features & TRACE_FEATURE_AARCH64_CONTEXT))
+      return nullptr;
+    return record.source_memory_value[3] + TRACE_AARCH64_METADATA_OFFSET;
+  }
+
+  void append(memory& mem, uint64_t va, uint64_t pa, unsigned size, bool valid, bool io, std::size_t slot) const
+  {
+    mem.append(va, pa, size, valid, io);
+    const auto* ext = context();
+    if (!ext || !(little_endian(ext + 1, 2) & (1u << slot)))
+      return;
+    if (ext[3] != champsim::lg2(PAGE_SIZE) || io || (va % PAGE_SIZE) + size <= PAGE_SIZE)
+      throw std::runtime_error("A64 trace continuation does not match the configured page size or access");
+    // A recorded access is at most 64 bytes, hence the second page
+    // contributes exactly one fragment on supported 64-byte lines.
+    const auto* tail = record.destination_memory_value[slot / 6] + TRACE_AARCH64_METADATA_OFFSET;
+    auto& last = mem.fragments.back();
+    last.pa = champsim::address{little_endian(tail + 8 * (slot % 6), 8)};
+    last.physical = true;
+  }
+
   // The first six slots retain their v2 offsets. A zero VA with a nonzero
   // width is a real access in the tagged format, including bare-metal code.
   template <typename Addresses, typename Widths, typename Physical>
@@ -97,7 +123,7 @@ struct metadata {
       const bool valid = present() ? (bytes[4 + write] & (1u << slot)) != 0 : pas[slot] != 0;
       const bool io = present() && (bytes[6 + write] & (1u << slot)) != 0;
       operands.emplace_back(vas[slot]);
-      mem.append(vas[slot], pas[slot], widths[slot], valid, io);
+      append(mem, vas[slot], pas[slot], widths[slot], valid, io, slot + (write ? 4 : 0));
     }
     if (present() && (features & TRACE_FEATURE_EXTRA_MEMORY) != 0) {
       for (unsigned i = 0; i < 5; ++i) {
@@ -107,7 +133,7 @@ struct metadata {
           continue;
         const auto va = little_endian(extra, 8);
         operands.emplace_back(va);
-        mem.append(va, little_endian(extra + 8, 8), size, (flags & 2) != 0, (flags & 4) != 0);
+        append(mem, va, little_endian(extra + 8, 8), size, (flags & 2) != 0, (flags & 4) != 0, 6 + i);
       }
     }
   }

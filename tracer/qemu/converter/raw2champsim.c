@@ -7,12 +7,14 @@
  * Build: make (requires Capstone and libzstd)
  *
  * Usage:
- *   ./raw2champsim [-v] [-n COUNT] [--asid-map PATH] <input.raw.zst> [output.champsim2.zst]
+ *   ./raw2champsim [options] <input.raw.zst> [output.champsim2.zst]
  *
  *   -v         Verbose: detailed progress every 1M instructions
  *              (default heartbeat is every 10M instructions)
  *   -n COUNT   Convert only the first COUNT instructions
  *   --asid-map PATH  Map zero-based raw instruction indices to 16-bit ASIDs
+ *   --page-map PATH  Static ASID VA PA SIZE ranges for this chunk
+ *   --page-size N    4096, 16384 or 65536
  *
  * If output is not specified, it is derived from input by replacing
  * .raw.zst with .champsim2.zst
@@ -69,6 +71,7 @@
 #define TRACE_FEATURE_AARCH64_METADATA     0x10
 #define TRACE_FEATURE_ASID                 0x20
 #define TRACE_FEATURE_EXTRA_MEMORY         0x40
+#define TRACE_FEATURE_AARCH64_CONTEXT     0x80
 
 /* QEMU captures values up to 16 bytes. The remainder of source value 0
  * carries the following little-endian fields when the metadata bit is set.
@@ -434,7 +437,10 @@ typedef struct {
   uint64_t type_int;
   uint64_t type_fp;
   uint64_t type_simd;
+  uint64_t unresolved, saved_targets, mapped_fetch, mapped_data, mapped_crossing;
 } ConvertStats;
+
+#include "aarch64_context.h"
 
 /* Stream change points so a large map does not need to fit in RAM. */
 typedef struct {
@@ -495,9 +501,12 @@ int main(int argc, char **argv)
 {
   bool     verbose   = false;
   uint64_t max_insns = 0;
-  const char *asid_path = NULL;
+  const char *asid_path = NULL, *page_path = NULL;
+  GuestMap pages = {.page_size = 4096};
   static const struct option options[] = {
     {"asid-map", required_argument, NULL, 'a'},
+    {"page-map", required_argument, NULL, 'p'},
+    {"page-size", required_argument, NULL, 's'},
     {NULL, 0, NULL, 0},
   };
 
@@ -506,6 +515,14 @@ int main(int argc, char **argv)
     switch (opt) {
     case 'v': verbose = true; break;
     case 'a': asid_path = optarg; break;
+    case 'p': page_path = optarg; break;
+    case 's':
+      if (strcmp(optarg, "4096") && strcmp(optarg, "16384") && strcmp(optarg, "65536")) {
+        fprintf(stderr, "ERROR: --page-size expects 4096, 16384 or 65536\n");
+        return 1;
+      }
+      pages.page_size = strtoull(optarg, NULL, 10);
+      break;
     case 'n': {
       char *end;
       errno = 0;
@@ -517,14 +534,14 @@ int main(int argc, char **argv)
       break;
     }
     default:
-      fprintf(stderr, "Usage: %s [-v] [-n COUNT] [--asid-map PATH] <input.raw.zst> [output.champsim2.zst]\n",
+      fprintf(stderr, "Usage: %s [-v] [-n COUNT] [--asid-map PATH] [--page-map PATH] [--page-size N] <input.raw.zst> [output.champsim2.zst]\n",
               argv[0]);
       return 1;
     }
   }
 
   if (optind >= argc || argc - optind > 2) {
-    fprintf(stderr, "Usage: %s [-v] [-n COUNT] [--asid-map PATH] <input.raw.zst> [output.champsim2.zst]\n",
+    fprintf(stderr, "Usage: %s [-v] [-n COUNT] [--asid-map PATH] [--page-map PATH] [--page-size N] <input.raw.zst> [output.champsim2.zst]\n",
             argv[0]);
     return 1;
   }
@@ -631,7 +648,11 @@ int main(int argc, char **argv)
   ConvertStats stats = {0};
   int          exit_status = 0; /* set to 1 on any truncated/corrupt record */
   AsidMap asids = {0};
-  uint16_t active_asid = 0;
+  uint16_t active_asid = UINT16_MAX;
+  if (page_path && !load_ranges(&pages, page_path, output_file)) {
+    exit_status = 1;
+    goto done;
+  }
   if (asid_path) {
     asids.fp = fopen(asid_path, "r");
     if (!asids.fp) {
@@ -651,12 +672,7 @@ int main(int argc, char **argv)
     }
   }
 
-  /* Unconditional jumps, calls and returns are taken even when the target
-   * happens to equal the next sequential address. */
-  #define BRANCH_DIRECTION_IS_KNOWN_TAKEN(bt)                                 \
-    ((bt) == CS_BRANCH_DIRECT_JUMP || (bt) == CS_BRANCH_INDIRECT ||           \
-     (bt) == CS_BRANCH_DIRECT_CALL || (bt) == CS_BRANCH_INDIRECT_CALL ||      \
-     (bt) == CS_BRANCH_RETURN)
+
 
   /* We need to look ahead one instruction to determine branch_taken.
    * Strategy: decode current instruction, but defer writing until we
@@ -664,14 +680,11 @@ int main(int argc, char **argv)
 
   input_instr_v2 prev_record = {0};
   bool           has_prev        = false;
-  uint64_t       prev_ip         = 0;
-  uint8_t        prev_instr_size = 0;
+
 
   while (1) {
     bool at_limit = max_insns > 0 && stats.total_insns >= max_insns;
-    /* With -n, only read past the limit to resolve a pending direction. */
-    if (at_limit && (!prev_record.is_branch ||
-        BRANCH_DIRECTION_IS_KNOWN_TAKEN(prev_record.reserved[TRACE_RESERVED_BRANCH_TYPE]))) break;
+    if (at_limit && !prev_record.is_branch) break;
 
     /* Read raw record header */
     uint32_t header;
@@ -712,9 +725,9 @@ int main(int argc, char **argv)
 
     /* The next IP settles the pending record's direction before -n stops us. */
     if (has_prev) {
-      uint8_t bt = prev_record.reserved[TRACE_RESERVED_BRANCH_TYPE];
-      prev_record.branch_taken = prev_record.is_branch &&
-          (BRANCH_DIRECTION_IS_KNOWN_TAKEN(bt) || ip != prev_ip + prev_instr_size);
+      bool transition = (prev_record.privilege != priv) ||
+                        (asids.pending && asids.index == stats.total_insns && asids.id != active_asid);
+      resolve_branch(&prev_record, ip, true, transition, at_limit, &stats);
       if (!writer_write(writer, &prev_record, sizeof(prev_record))) {
         fprintf(stderr, "ERROR: write failed\n");
         exit_status = 1;
@@ -814,6 +827,14 @@ int main(int argc, char **argv)
       meta[META_ASID + 1] = (uint8_t)(active_asid >> 8);
     }
 
+    uint64_t instruction_pa;
+    if (translate_range(&pages, active_asid, ip, &instruction_pa)) {
+      uint8_t *tail = context_tail(&rec);
+      tail[0] |= 4;
+      memcpy(tail + 8, &instruction_pa, 8);
+      ++stats.mapped_fetch;
+    }
+
     decoded_regs_t d = decode_aarch64(insn_bytes, isz);
     if (d.reg_overflow) {
       fprintf(stderr, "ERROR: register operand overflow at insn #%" PRIu64 " (ip=0x%" PRIx64 ")\n",
@@ -864,9 +885,26 @@ int main(int argc, char **argv)
     for (int m = 0; m < nmem; m++) {
       const RawMemOp *op = &mem_ops[m];
       const bool write = op->is_write;
-      const bool valid = op->pa_valid && !op->pa_is_io;
-      const uint64_t pa = valid ? op->paddr : 0;
+      bool valid = op->pa_valid && !op->pa_is_io;
+      uint64_t pa = valid ? op->paddr : 0, mapped;
       const unsigned slot = write ? writes++ : reads++;
+      if (translate_range(&pages, active_asid, op->addr, &mapped)) {
+        if (op->pa_is_io || (valid && mapped != pa)) {
+          fprintf(stderr, "ERROR: guest RAM map conflicts with capture at instruction #%" PRIu64 "\n", stats.total_insns);
+          exit_status = 1;
+          goto done;
+        }
+        if (!valid) ++stats.mapped_data;
+        valid = true;
+        pa = mapped;
+      }
+      const uint64_t left = pages.page_size - (op->addr % pages.page_size);
+      if (!op->pa_is_io && left < op->size && op->addr <= UINT64_MAX - left &&
+          translate_range(&pages, active_asid, op->addr + left, &mapped)) {
+        bool extra = slot >= (write ? NUM_INSTR_DESTINATIONS : NUM_INSTR_SOURCES);
+        set_continuation(&rec, extra ? 6 + extras : (write ? 4 : 0) + slot, mapped, pages.page_size);
+        ++stats.mapped_crossing;
+      }
       if (slot >= (write ? NUM_INSTR_DESTINATIONS : NUM_INSTR_SOURCES)) {
         if (extras == EXTRA_MEMORY_SLOTS) {
           stats.mem_overflow++;
@@ -910,8 +948,7 @@ int main(int argc, char **argv)
 
     /* Save for next iteration (to determine branch_taken) */
     prev_record     = rec;
-    prev_ip         = ip;
-    prev_instr_size = isz;
+
     has_prev        = true;
 
     /* Progress heartbeat. Coarse (every 10M insns) by DEFAULT so long
@@ -938,44 +975,16 @@ int main(int argc, char **argv)
     }
   }
 
-  /* The final record has no successor, so branch_taken cannot be derived by
-   * the usual lookahead (taken == next_ip != fallthrough).
-   *
-   * This used to be written with branch_taken left at 0. That was harmless
-   * while ChampSim re-inferred everything -- it overwrites the direction for
-   * every unconditional class anyway -- but the moment reserved[0] is trusted,
-   * a BRANCH_DIRECT_CALL carrying branch_taken = 0 is a not-taken call, which
-   * is not a thing. With rotate=N the boundary recurs once per chunk, so this
-   * is not a one-off.
-   *
-   * An unconditional transfer is taken by definition, so say so -- the same
-   * rule the ordinary path applies via BRANCH_DIRECTION_IS_KNOWN_TAKEN(). A
-   * trailing CONDITIONAL branch is genuinely unknowable: drop it rather than
-   * guess a direction, since a fabricated direction is indistinguishable from
-   * a real one downstream. One instruction per file is a rounding error; a
-   * silently wrong one is not. */
   if (has_prev) {
-    bool drop_final = false;
-    if (prev_record.is_branch) {
-      uint8_t bt = prev_record.reserved[TRACE_RESERVED_BRANCH_TYPE];
-      if (BRANCH_DIRECTION_IS_KNOWN_TAKEN(bt)) {
-        prev_record.branch_taken = 1;
-      } else { /* CONDITIONAL, OTHER: direction not derivable */
-        drop_final = true;
-      }
-    }
-    if (drop_final) {
-      fprintf(stderr,
-              "note: dropped final record (ip=0x%" PRIx64 ", conditional or other branch "
-              "with no successor -- direction not derivable)\n",
-              prev_record.ip);
-    } else if (!writer_write(writer, &prev_record, sizeof(prev_record))) {
+    resolve_branch(&prev_record, 0, false, false, true, &stats);
+    if (!writer_write(writer, &prev_record, sizeof(prev_record))) {
       fprintf(stderr, "ERROR: write failed (final)\n");
       exit_status = 1;
     }
   }
 
 done:
+  free(pages.ranges);
   if (verbose) fprintf(stderr, "\n");
   /* Validate the whole sidecar, including entries beyond a -n prefix. */
   while (!exit_status && asids.pending)
@@ -1010,6 +1019,11 @@ done:
   /* Print statistics */
   printf("=== Conversion Complete ===\n");
   printf("Total instructions:     %" PRIu64 "\n", stats.total_insns);
+  printf("  Unresolved branches:  %" PRIu64 "\n", stats.unresolved);
+  printf("  Saved targets:        %" PRIu64 "\n", stats.saved_targets);
+  printf("  Mapped instructions:  %" PRIu64 "\n", stats.mapped_fetch);
+  printf("  Mapped data:          %" PRIu64 "\n", stats.mapped_data);
+  printf("  Mapped second pages:  %" PRIu64 "\n", stats.mapped_crossing);
   printf("Written instructions:   %" PRIu64 "\n", emitted);
   printf("  User mode:            %" PRIu64 " (%.1f%%)\n",
          stats.user_insns,

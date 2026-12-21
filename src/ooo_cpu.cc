@@ -259,7 +259,9 @@ long O3_CPU::fetch_instruction()
 
   // Find the chunk of instructions in the block
   auto no_match_ip = [](const auto& lhs, const auto& rhs) {
-    return lhs.memory_asid() != rhs.memory_asid() || champsim::block_number{lhs.ip} != champsim::block_number{rhs.ip};
+    return lhs.memory_asid() != rhs.memory_asid() || champsim::block_number{lhs.ip} != champsim::block_number{rhs.ip} ||
+           lhs.arm_fetch_physical != rhs.arm_fetch_physical ||
+           (lhs.arm_fetch_physical && champsim::block_number{lhs.arm_fetch_pa} != champsim::block_number{rhs.arm_fetch_pa});
   };
 
   auto l1i_req_begin = std::find_if(std::begin(IFETCH_BUFFER), std::end(IFETCH_BUFFER), fetch_ready);
@@ -286,6 +288,8 @@ bool O3_CPU::do_fetch_instruction(std::deque<ooo_model_instr>::iterator begin, s
 {
   CacheBus::request_type fetch_packet;
   fetch_packet.v_address = begin->ip;
+  fetch_packet.trace_pa_valid = use_trace_pa && begin->arm_fetch_physical;
+  fetch_packet.trace_pa = begin->arm_fetch_pa;
   const auto asid = begin->memory_asid();
   std::copy(asid.begin(), asid.end(), fetch_packet.asid);
   fetch_packet.instr_id = begin->instr_id;
@@ -844,7 +848,10 @@ long O3_CPU::handle_memory_return()
 
     while (fetch_bw.has_remaining() && !l1i_entry.instr_depend_on_me.empty()) {
       auto fetched = std::find_if(std::begin(IFETCH_BUFFER), std::end(IFETCH_BUFFER), ooo_model_instr::matches_id(l1i_entry.instr_depend_on_me.front()));
-      if (fetched != std::end(IFETCH_BUFFER) && champsim::block_number{fetched->ip} == champsim::block_number{l1i_entry.v_address} && fetched->fetch_issued) {
+      if (fetched != std::end(IFETCH_BUFFER) && fetched->fetch_issued &&
+          (use_trace_pa && fetched->arm_fetch_physical
+               ? champsim::block_number{fetched->arm_fetch_pa} == champsim::block_number{l1i_entry.address}
+               : champsim::block_number{fetched->ip} == champsim::block_number{l1i_entry.v_address})) {
         fetched->fetch_completed = true;
         fetch_bw.consume();
         ++progress;
@@ -894,6 +901,11 @@ namespace
 void count_arm_retirement(cpu_stats& stats, const ooo_model_instr& instr, bool use_pa)
 {
   stats.arm.increment(arm_event::instructions);
+  stats.arm.increment(instr.arm_kernel ? arm_event::kernel : arm_event::user);
+  if (instr.arm_unknown_branch)
+    stats.arm.increment(arm_event::unresolved_branches);
+  if (use_pa && instr.arm_fetch_physical)
+    stats.arm.increment(arm_event::mapped_instructions);
   if (instr.explicit_asid)
     stats.arm.increment(arm_event::explicit_asid);
   for (const auto& access : instr.arm_memory.fragments) {

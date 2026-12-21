@@ -23,7 +23,8 @@ int main()
   static_assert(champsim::TRACE_FEATURE_ASID == 0x20 && champsim::TRACE_FEATURE_EXTRA_MEMORY == 0x40);
   for (std::size_t i = 0; i < records.size(); ++i) {
     const auto& r = records[i];
-    if (r.reserved[champsim::TRACE_RESERVED_FEATURES] != features || r.reserved[champsim::TRACE_RESERVED_BRANCH_TYPE] != types[i] ||
+    const auto expected = features | (i == 4 ? champsim::TRACE_FEATURE_AARCH64_CONTEXT : 0);
+    if (r.reserved[champsim::TRACE_RESERVED_FEATURES] != expected || r.reserved[champsim::TRACE_RESERVED_BRANCH_TYPE] != types[i] ||
         r.reserved[champsim::TRACE_RESERVED_TRACER_ID] != 4 || r.is_branch != (types[i] != 7) || r.branch_taken != taken[i]) {
       std::cerr << "Unexpected branch fields at record " << i << '\n';
       return 1;

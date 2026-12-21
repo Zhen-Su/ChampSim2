@@ -9,12 +9,14 @@
 #include "instruction.h"
 
 enum class arm_event : uint8_t {
-  instructions, opcode_records, explicit_asid, physical_fragments, fallback_fragments, mmio_fragments, split_accesses,
+  instructions, opcode_records, explicit_asid, user, kernel, unresolved_branches, mapped_instructions,
+  physical_fragments, fallback_fragments, mmio_fragments, split_accesses,
   acquire, release, dmb, dsb, isb, exclusive_load, exclusive_store, atomic, clrex
 };
 
 inline constexpr std::array arm_event_names{
-    "instructions", "opcode_records", "explicit_asid", "physical_fragments", "fallback_fragments", "mmio_fragments", "split_accesses",
+    "instructions", "opcode_records", "explicit_asid", "user", "kernel", "unresolved_branches", "mapped_instructions",
+    "physical_fragments", "fallback_fragments", "mmio_fragments", "split_accesses",
     "acquire", "release", "dmb", "dsb", "isb", "exclusive_load", "exclusive_store", "atomic", "clrex"};
 static_assert(arm_event_names.size() == static_cast<std::size_t>(arm_event::clrex) + 1);
 

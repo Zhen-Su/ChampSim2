@@ -103,6 +103,11 @@ struct ooo_model_instr : champsim::program_ordered<ooo_model_instr> {
   bool is_branch = false;
   bool is_aarch64 = false;
   bool arm_metadata = false;
+  bool arm_fixed_target = false;
+  bool arm_unknown_branch = false;
+  bool arm_kernel = false;
+  bool arm_fetch_physical = false;
+  champsim::address arm_fetch_pa{};
   bool explicit_asid = false;
   int8_t arm_base_destination = -1;
   uint32_t arm_opcode = 0;
@@ -192,6 +197,16 @@ private:
         const champsim::aarch64::metadata meta{instr};
         arm_metadata = meta.present();
         arm_opcode = meta.opcode();
+        arm_kernel = instr.privilege != 0;
+        if (const auto* context = meta.context(); context != nullptr) {
+          arm_unknown_branch = (context[0] & 1) != 0;
+          arm_fixed_target = (context[0] & 2) != 0;
+          arm_fetch_physical = (context[0] & 4) != 0;
+          if (arm_fixed_target)
+            branch_target = champsim::address{champsim::aarch64::little_endian(context + 16, 8)};
+          if (arm_fetch_physical)
+            arm_fetch_pa = champsim::address{champsim::aarch64::little_endian(context + 8, 8)};
+        }
         explicit_asid = arm_metadata && (meta.features & champsim::TRACE_FEATURE_ASID) != 0;
         if (explicit_asid)
           asid = {meta.bytes[10], meta.bytes[11]};
@@ -233,8 +248,8 @@ private:
         if (instr.destination_memory[slot] != 0 || (arm_metadata && instr.destination_memory_size[slot] != 0)) {
           destination_memory_pa.at(compacted) = champsim::address{instr.destination_memory_pa[slot]};
           destination_memory_size.at(compacted) = instr.destination_memory_size[slot];
-          std::copy(std::begin(instr.destination_memory_value[slot]), std::end(instr.destination_memory_value[slot]),
-                    std::begin(destination_memory_value.at(compacted)));
+          const auto count = arm_metadata ? champsim::TRACE_AARCH64_METADATA_OFFSET : MAX_MEM_VALUE_SIZE;
+          std::copy_n(std::begin(instr.destination_memory_value[slot]), count, std::begin(destination_memory_value.at(compacted)));
           ++compacted;
         }
       }
@@ -295,6 +310,12 @@ private:
       // ambiguity -- it records the real direction for conditionals and marks
       // calls and returns taken, which they unconditionally are.
       branch_taken = is_branch && (instr.branch_taken != 0);
+      // Keep the instruction and its dependencies at a discontinuity.
+      // An unobservable outcome cannot train a predictor or count as a miss.
+      if (arm_unknown_branch) {
+        branch = NOT_BRANCH;
+        is_branch = branch_taken = false;
+      }
     } else if (!reads_sp && !reads_flags && writes_ip && !reads_other) {
       // direct jump
       is_branch = true;

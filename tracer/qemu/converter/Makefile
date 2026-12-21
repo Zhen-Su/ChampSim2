@@ -16,7 +16,7 @@ all: raw2champsim
 raw2champsim: raw2champsim.o decode_aarch64.o
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(ZSTD_LIBS) $(CAPSTONE_LIBS) $(LDLIBS)
 
-raw2champsim.o: raw2champsim.c decode.h
+raw2champsim.o: raw2champsim.c decode.h aarch64_context.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(ZSTD_CFLAGS) -c -o $@ $<
 
 decode_aarch64.o: decode_aarch64.c decode.h

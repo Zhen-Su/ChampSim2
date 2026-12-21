@@ -54,6 +54,7 @@ constexpr unsigned char TRACE_FEATURE_EXTENDED_REGISTERS = 0x08;
 constexpr unsigned char TRACE_FEATURE_AARCH64_METADATA = 0x10;
 constexpr unsigned char TRACE_FEATURE_ASID = 0x20;
 constexpr unsigned char TRACE_FEATURE_EXTRA_MEMORY = 0x40;
+constexpr unsigned char TRACE_FEATURE_AARCH64_CONTEXT = 0x80; // context flags at byte 336
 
 // Only tagged A64 records use the 48 bytes following the first 16-byte
 // QEMU value. Other producers can still store a full 64-byte value here.
