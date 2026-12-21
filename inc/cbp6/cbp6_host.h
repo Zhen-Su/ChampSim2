@@ -40,6 +40,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -127,7 +128,9 @@ class host
   // remembered between the two, because scheduling rewrites
   // ooo_model_instr::destination_registers with physical IDs in place
   // (O3_CPU::do_scheduling) before execute is reached.
-  std::unordered_map<uint64_t, unsigned> pending_reg_;
+  // Execute supplies at most one value per instruction. Multiple writes
+  // invalidate all their slots at decode and have no single value recipient.
+  std::unordered_map<uint64_t, std::optional<unsigned>> pending_reg_;
   uint64_t registers_marked_{0};
   uint64_t values_delivered_{0};
 
@@ -206,16 +209,20 @@ public:
   [[nodiscard]] std::size_t pending_register_writes() const { return std::size(pending_reg_); }
 
   // Called at decode for each architectural destination register.
-  void decode_notify(uint64_t instr_id, uint8_t arch_dst_reg)
+  void decode_notify(uint64_t instr_id, uint8_t arch_dst_reg, bool is_aarch64 = false)
   {
     if constexpr (champsim::is_detected_v<tenant_takes_decode_notify, Tenant>) {
-      const auto slot = cbp6_register(arch_dst_reg);
+      const auto slot = cbp6_register(arch_dst_reg, is_aarch64);
+      if constexpr (champsim::is_detected_v<tenant_takes_execute_notify, Tenant>) {
+        auto [it, first] = pending_reg_.try_emplace(instr_id, slot);
+        if (!first)
+          it->second.reset();
+      }
       if (!slot.has_value()) {
         return; // not a data register, or a number the mapping does not know
       }
 
       tenant_.decode_notify(instr_id, 0, *slot);
-      pending_reg_.insert_or_assign(instr_id, *slot);
       ++registers_marked_;
     }
   }
@@ -231,8 +238,8 @@ public:
         return;
       }
 
-      if (has_value) {
-        tenant_.execute_notify(instr_id, 0, found->second, value);
+      if (has_value && found->second.has_value()) {
+        tenant_.execute_notify(instr_id, 0, *found->second, value);
         ++values_delivered_;
       }
       pending_reg_.erase(found);

@@ -1,6 +1,9 @@
 #include <catch.hpp>
 
 #include <cstdint>
+#include <memory>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "instr.h"
@@ -34,7 +37,44 @@ struct silent_branch_predictor : champsim::modules::branch_predictor {
   bool predict_branch(champsim::address /*ip*/) { return false; }
   // deliberately no branch_predictor_final_stats
 };
+
+struct legacy_decode_predictor : champsim::modules::branch_predictor {
+  using branch_predictor::branch_predictor;
+  std::vector<std::pair<uint64_t, uint8_t>> decoded{};
+  void branch_decode_notify(uint64_t id, uint8_t reg) { decoded.emplace_back(id, reg); }
+};
+
+struct tagged_decode_predictor : champsim::modules::branch_predictor {
+  using branch_predictor::branch_predictor;
+  std::vector<std::tuple<uint64_t, uint8_t, bool>> decoded{};
+  void branch_decode_notify(uint64_t id, uint8_t reg, bool arm = false) { decoded.emplace_back(id, reg, arm); }
+};
 } // namespace
+
+TEST_CASE("Merged DIB hits and ordinary decode notify both predictor interfaces once in program order")
+{
+  O3_CPU uut{champsim::core_builder{}.dispatch_buffer_size(4).dib_inorder_width(champsim::bandwidth::maximum_type{2})};
+  auto subscribers = std::make_unique<O3_CPU::branch_module_model<legacy_decode_predictor, tagged_decode_predictor>>(&uut);
+  auto& [legacy, tagged] = subscribers->intern_;
+  uut.install_branch_module(std::move(subscribers));
+
+  auto hit = champsim::test::instruction_with_ip(0x1000);
+  hit.instr_id = 7;
+  hit.destination_registers = {64, 6};
+  hit.is_aarch64 = true;
+  uut.DIB_HIT_BUFFER.push_back(hit);
+  auto miss = champsim::test::instruction_with_ip(0x1004);
+  miss.instr_id = 8;
+  miss.destination_registers = {6};
+  uut.DECODE_BUFFER.push_back(miss);
+
+  REQUIRE(uut.decode_instruction() == 2);
+  REQUIRE(uut.decode_instruction() == 0);
+  const decltype(legacy.decoded) expected_legacy{{7, 64}, {7, 6}, {8, 6}};
+  const decltype(tagged.decoded) expected_tagged{{7, 64, true}, {7, 6, true}, {8, 6, false}};
+  REQUIRE(legacy.decoded == expected_legacy);
+  REQUIRE(tagged.decoded == expected_tagged);
+}
 
 TEST_CASE("A branch predictor's final-stats hook is dispatched")
 {

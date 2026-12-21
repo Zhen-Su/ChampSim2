@@ -93,6 +93,54 @@ TEST_CASE("An instruction with no knowable value leaves the register unknown")
   REQUIRE(c.at(0).name == "decode");
 }
 
+TEST_CASE("AArch64 multi-destination writes invalidate each slot and cannot receive a single load value")
+{
+  champsim::cbp6::host<value_tenant> uut;
+  // LDP X0, X1, [SP], #16 followed by a load of D0, completed out of order.
+  uut.decode_notify(7, 64, true);
+  uut.decode_notify(7, 65, true);
+  uut.decode_notify(7, champsim::REG_STACK_POINTER, true);
+  uut.decode_notify(8, 96, true);
+  uut.execute_notify(8, true, 0xabcdef);
+  uut.execute_notify(7, true, 0xdeadbeef); // even a spurious value must be ignored
+  REQUIRE(uut.pending_register_writes() == 0);
+
+  const auto& c = uut.tenant().calls;
+  REQUIRE(c.size() == 5);
+  CHECK(c.at(0).reg == 0);
+  CHECK(c.at(1).reg == 1);
+  CHECK(c.at(2).reg == 31);
+  CHECK(c.at(3).reg == 32);
+  CHECK(c.at(4).name == "execute");
+  CHECK(c.at(4).reg == 32);
+  CHECK(c.at(4).seq_no == 8);
+  CHECK(c.at(4).value == 0xabcdef);
+}
+
+TEST_CASE("An unmapped AArch64 destination cannot make a multi-write look like a single-target load")
+{
+  champsim::cbp6::host<value_tenant> uut;
+  uut.decode_notify(7, 200, true);
+  uut.decode_notify(7, 64, true);
+  uut.execute_notify(7, true, 123);
+  REQUIRE(uut.tenant().calls.size() == 1);
+  REQUIRE(uut.tenant().calls.front().name == "decode");
+  REQUIRE(uut.pending_register_writes() == 0);
+}
+
+TEST_CASE("A decode-only CBP6 tenant does not accumulate pending writes")
+{
+  struct decode_only_tenant : plain_tenant {
+    unsigned marked = 0;
+    void decode_notify(uint64_t, uint8_t, uint64_t) { ++marked; }
+  };
+  champsim::cbp6::host<decode_only_tenant> uut;
+  uut.decode_notify(1, 94, true);
+  uut.execute_notify(1, false, 0);
+  REQUIRE(uut.tenant().marked == 1);
+  REQUIRE(uut.pending_register_writes() == 0);
+}
+
 TEST_CASE("An execute notification without a matching decode is ignored")
 {
   champsim::cbp6::host<value_tenant> uut;

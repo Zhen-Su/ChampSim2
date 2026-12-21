@@ -12,7 +12,7 @@
 // as a float, ==64 as flag bits -- so a register mapped into the wrong band is
 // hashed with the wrong function and quietly produces a meaningless feature.
 //
-// ChampSim's numbers are Pin's x86 REG enum truncated to a byte. Measured over
+// Legacy numbers are Pin's x86 REG enum truncated to a byte. Measured over
 // 3M records of 723.llvm_r.sp1, exactly 38 distinct values occur:
 //   3-18     general purpose registers
 //   25       flags
@@ -22,6 +22,24 @@
 // can detect it being wrong.
 
 using champsim::cbp6::cbp6_register;
+
+TEST_CASE("Tagged AArch64 registers cover all 65 CBP6 slots without collisions")
+{
+  for (unsigned char i = 0; i < 31; ++i)
+    REQUIRE(cbp6_register(static_cast<unsigned char>(64 + i), true) == i); // X0-X30
+  REQUIRE(cbp6_register(champsim::REG_STACK_POINTER, true) == 31u);
+  for (unsigned char i = 0; i < 32; ++i)
+    REQUIRE(cbp6_register(static_cast<unsigned char>(96 + i), true) == 32u + i); // V0-V31
+  REQUIRE(cbp6_register(champsim::REG_FLAGS, true) == 64u);
+
+  for (unsigned char reg : std::array<unsigned char, 9>{0, 3, 18, 26, 63, 95, 128, 155, 200})
+    REQUIRE_FALSE(cbp6_register(reg, true).has_value());
+
+  // ID 6 denotes a different register in the legacy Pin trace.
+  REQUIRE(cbp6_register(champsim::REG_STACK_POINTER) == 3u);
+  REQUIRE_FALSE(cbp6_register(64).has_value());
+  REQUIRE_FALSE(cbp6_register(96).has_value());
+}
 
 TEST_CASE("x86 general purpose registers map into the integer band")
 {

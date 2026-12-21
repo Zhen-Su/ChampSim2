@@ -6,18 +6,11 @@
  *
  * RUNLTS's headline contribution is a statistical-corrector component indexed by
  * a digest of recently produced architectural REGISTER VALUES, fed through
- * decode_notify()/execute_notify(). ChampSim traces carry register indices and
- * memory addresses but no register values, so that channel cannot be driven and
- * is left inert -- hence the _norv suffix. What runs here is RUNLTS minus its
- * distinguishing feature.
- *
- * The component degrades cleanly rather than breaking, and its inertness is
- * structural rather than merely observed: champsim::cbp6::host has no notion of
- * decode_notify()/execute_notify() and never calls them, so RegFileState entries
- * never become valid, register_values stays -1, the guard in predict() never
- * selects a register, and RBias contributes exactly nothing. Nothing asserts and
- * nothing looks wrong at runtime -- which is why the limitation is in the module
- * name. A result from this module must never be reported as "the CBP2025 winner".
+ * decode_notify()/execute_notify(). The historical _norv name is retained for
+ * configuration compatibility. The default build has no register values. With
+ * CHAMPSIM_TRACE_MEMORY_VALUES enabled, some v2 loads can supply their value at
+ * execution. ALU results and ambiguous multi-destination writes stay unknown.
+ * This partial channel cannot reproduce the championship's full value stream.
  *
  * Measured cost of the missing channel, in CBP6's own simulator over 18 traces:
  * +6.33% MPKI, +0.84% CycWpPKI. See the design doc, section 2.1.
@@ -56,7 +49,7 @@ public:
   // CPPFLAGS=-DCHAMPSIM_TRACE_MEMORY_VALUES=1 and the trace carries memory
   // values; otherwise every execute notification reports "no value" and the
   // predictor runs exactly as it did before. The final-stats line says which.
-  void branch_decode_notify(uint64_t instr_id, uint8_t arch_dst_reg);
+  void branch_decode_notify(uint64_t instr_id, uint8_t arch_dst_reg, bool is_aarch64 = false);
   void branch_execute_notify(uint64_t instr_id, bool has_value, uint64_t value);
 };
 

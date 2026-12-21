@@ -9,7 +9,8 @@
  * into the wrong band is therefore hashed with the wrong function and yields a
  * feature that looks valid and means nothing.
  *
- * ChampSim's numbers are Pin's x86 REG enum truncated to a byte, which is dense
+ * Tagged QEMU AArch64 traces use the IDs in tracer/qemu/converter/decode_aarch64.c.
+ * Legacy traces use Pin's x86 REG enum truncated to a byte, which is dense
  * in neither value nor meaning. Measured over 3M records of 723.llvm_r.sp1,
  * exactly 38 distinct numbers occur: 3-18 (GPRs), 25 (flags), 26 (instruction
  * pointer) and 155-189 (SIMD).
@@ -31,11 +32,21 @@ namespace champsim::cbp6
 // The slot a CBP2025 tenant should use for this ChampSim register, or nullopt if
 // the register carries nothing useful (the no-register sentinel, the
 // instruction pointer, or a number this mapping does not recognise).
-[[nodiscard]] inline constexpr std::optional<unsigned> cbp6_register(unsigned char champsim_reg)
+[[nodiscard]] inline constexpr std::optional<unsigned> cbp6_register(unsigned char champsim_reg, bool is_aarch64 = false)
 {
   // Flags: the one register whose slot is fixed by the tenant's hashing.
   if (champsim_reg == static_cast<unsigned char>(champsim::REG_FLAGS)) {
     return 64U;
+  }
+
+  // SP shares its trace ID with a legacy Pin GPR. Only the explicit ISA tag
+  // selects this mapping. X0-X30 and V0-V31 share an offset of 64.
+  if (is_aarch64) {
+    if (champsim_reg == static_cast<unsigned char>(champsim::REG_STACK_POINTER))
+      return 31U;
+    if ((champsim_reg >= 64 && champsim_reg <= 94) || (champsim_reg >= 96 && champsim_reg <= 127))
+      return champsim_reg - 64U;
+    return std::nullopt;
   }
 
   // The instruction pointer is not a data register -- its value is the PC, which
