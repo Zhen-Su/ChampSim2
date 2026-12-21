@@ -1,0 +1,112 @@
+# Single-core A64 experiment profile. See docs/kunpeng.md.
+# Measured on one HiSilicon CPU, MIDR 0x480fd020. No claim of SKU equivalence.
+# Measured L1 and L2 geometry, default LLC (hardware has 128-byte lines).
+# Use with a 4 KiB build. All guest PAs must fit below the partition boundary.
+# For a larger VM, raise synthetic_base and ensure sufficient DRAM capacity.
+[vmem]
+pte_page_size = 4096
+num_levels = 4
+synthetic_base = 2147483648
+
+[cache.cpu0_l1i]
+sets = 256
+ways = 4
+
+[cache.cpu0_l2c]
+sets = 2048
+ways = 10
+
+# Initial estimates only. Validate against separate workloads.
+# Effective throughput limits for the default single-core topology.
+# Port counts and intervals jointly fit rates, without identifying physical units.
+[ooo_cpu.cpu0]
+lq_width = 3
+[cache.cpu0_l1d]
+sets = 256
+ways = 4
+max_tag_check = 6
+[cache.cpu0_dtlb]
+max_tag_check = 6
+
+[ooo_cpu.cpu0.basic_btb]
+fixed_4byte_calls = true
+
+[ooo_cpu.cpu0.aarch64]
+enabled = true
+early_load = true
+pair_agu_cost = 1
+
+[ooo_cpu.cpu0.aarch64.integer]
+latency = 1
+initiation_interval = 1
+ports = 4
+
+[ooo_cpu.cpu0.aarch64.multiply]
+latency = 3
+initiation_interval = 1
+ports = 2
+
+[ooo_cpu.cpu0.aarch64.divide]
+latency = 13
+initiation_interval = 25
+ports = 2
+
+[ooo_cpu.cpu0.aarch64.fp]
+latency = 2
+initiation_interval = 1
+ports = 4
+
+[ooo_cpu.cpu0.aarch64.simd]
+latency = 2
+initiation_interval = 1
+ports = 4
+
+[ooo_cpu.cpu0.aarch64.agu]
+# L1 load-use 4.051 cycles includes the cache. Leave agu.latency unchanged.
+initiation_interval = 3
+ports = 4
+
+[ooo_cpu.cpu0.aarch64.fp_multiply]
+latency = 3
+initiation_interval = 1
+ports = 3
+
+[ooo_cpu.cpu0.aarch64.fp_divide]
+latency = 10
+initiation_interval = 5
+ports = 3
+
+[ooo_cpu.cpu0.aarch64.fp_sqrt]
+latency = 15
+initiation_interval = 11
+ports = 4
+
+[ooo_cpu.cpu0.aarch64.fp_fma]
+latency = 2
+initiation_interval = 1
+ports = 3
+
+[ooo_cpu.cpu0.aarch64.simd_fp_add]
+latency = 2
+initiation_interval = 1
+ports = 4
+
+[ooo_cpu.cpu0.aarch64.simd_fp_multiply]
+latency = 3
+initiation_interval = 1
+ports = 3
+
+[ooo_cpu.cpu0.aarch64.simd_divide]
+latency = 15
+initiation_interval = 11
+ports = 4
+
+[ooo_cpu.cpu0.aarch64.simd_sqrt]
+latency = 25
+initiation_interval = 21
+ports = 4
+
+[ooo_cpu.cpu0.aarch64.simd_fma]
+latency = 2
+initiation_interval = 1
+ports = 4

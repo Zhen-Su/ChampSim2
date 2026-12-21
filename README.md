@@ -49,6 +49,8 @@ one core with 4 KiB pages.
 The [AArch64 guide](docs/arm64.md) covers [QEMU capture and conversion](tracer/qemu/README.md),
 the [example core](configs/arm64.toml), [controlled comparisons](tools/autochamp/arm64.toml)
 and [hardware calibration](tools/arm64-calibration/README.md).
+The [Kunpeng experiment](docs/kunpeng.md) includes a measured profile,
+two standalone Linux workloads and paired cold and warmed replays.
 For an existing converted v2 trace, run
 
 ```bash
