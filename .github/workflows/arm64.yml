@@ -1,0 +1,105 @@
+name: ARM64 trace and simulator
+
+on:
+  push:
+    branches: [dev]
+  pull_request:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  aarch64:
+    runs-on: ubuntu-24.04
+    container: debian:trixie-slim
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      CHAMPSIM_LIBRARIES: -llzma -lz -lbz2 -lzstd -lfmt -ltomlplusplus
+      QEMU_PREFIX: /tmp/qemu
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Install Debian build and guest tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config python3 util-linux \
+            libcli11-dev libcatch2-dev libfmt-dev libtomlplusplus-dev nlohmann-json3-dev \
+            liblzma-dev zlib1g-dev libbz2-dev libzstd-dev zstd libglib2.0-dev libcapstone-dev \
+            qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Get the plugin API for the installed QEMU release
+        run: |
+          version=$(qemu-system-aarch64 --version | awk 'NR == 1 {print $4}')
+          [[ $version =~ ^10\.0\.[0-9]+$ ]]
+          mkdir -p "$QEMU_PREFIX/include"
+          header="$QEMU_PREFIX/include/qemu-plugin.h"
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/qemu/qemu/v$version/include/qemu/qemu-plugin.h" -o "$header"
+          # QEMU 10.0.x plugin API v4. Review header changes before updating the digest.
+          echo "ceca12f3ba448340b38223617b1c66d7b92e0e0d78687d1e108c42287542836e  $header" | sha256sum -c -
+
+      - name: Check the converter, batch tooling and calibration kernels
+        run: |
+          make -C tracer/qemu test
+          python3 -m unittest discover -s tracer/qemu/scripts/tests
+          python3 -m unittest discover -s tools/autochamp
+          python3 -m unittest discover -s tools/arm64-experiments
+          aarch64-linux-gnu-gcc -std=c11 -O3 -Wall -Wextra -Werror -march=armv8-a -static \
+            -no-pie tools/arm64-experiments/workload.c -o /tmp/query
+          make -C tools/arm64-calibration CROSS_COMPILE=aarch64-linux-gnu- calibrate test
+
+      - name: Exercise guest markers, ASID changes and atomic memory operations
+        run: |
+          make -C tracer/qemu/plugin test-asid test-roi
+          bash tracer/qemu/converter/tests/atomics/run.sh
+
+      - name: Build ChampSim with the system libraries
+        run: |
+          # Expose Debian libraries to the build policy and bridge Catch2 v3's header layout.
+          deps=vcpkg_installed/x64-linux
+          mkdir -p "$deps/include" "$deps/lib"
+          echo '#include <catch2/catch_all.hpp>' > "$deps/include/catch.hpp"
+          for lib in lib{lzma,z,bz2,zstd,fmt,tomlplusplus}.so lib{Catch2Main,Catch2}.a; do
+            ln -s "$(realpath -e "$(g++ -print-file-name="$lib")")" "$deps/lib/$lib"
+          done
+          python3 config.sh
+          make -j3
+
+      - name: Capture, convert and replay AArch64 instructions
+        run: |
+          scratch=$(mktemp -d)
+          make -C tracer/qemu e2e SCRATCH="$scratch" CHAMPSIM_BIN="$PWD/bin/champsim"
+          bin/champsim --trace-version 2 --config configs/arm64.toml -w 1000 -i 10000 \
+            --toml "$scratch/stats.toml" -- "$scratch"/champsim-aarch64.*/mb.champsim2.zst
+          python3 - "$scratch/stats.toml" <<'PY'
+          import sys, tomllib
+          with open(sys.argv[1], "rb") as stream:
+              core = tomllib.load(stream)["phase"]["simulation"]["roi"]["core"]["cpu0"]
+          assert core["aarch64"]["opcode_records"] == core["instructions"] >= 10_000
+          assert core["aarch64"]["physical_fragments"] > 0
+          PY
+
+      - name: Run the C++ regression suite
+        run: |
+          python3 -m unittest discover -s test/python -p test_trace_integrity.py
+          make -j3 test/bin/000-test-main
+          # Trace tests create local files. Permission tests require a non-root user.
+          work=$(mktemp -d)
+          cp -r configs "$work/"
+          install test/bin/000-test-main "$work/tests"
+          chown nobody "$work"
+          cd "$work"
+          runuser -u nobody -- ./tests --order rand --reporter compact
