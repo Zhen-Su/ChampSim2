@@ -1,0 +1,13 @@
+/plugin/champsim_tracer.so
+/plugin/trace_inspector
+/converter/raw2champsim
+/converter/tests/decode_aarch64_test
+/tests/check_v2
+*.raw
+*.raw.zst
+*.champsim2.zst
+trace_vcpu*_manifest.txt
+trace_metadata.txt
+guest_config.txt
+run_trace.sh
+trace_start
