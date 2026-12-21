@@ -48,8 +48,10 @@ This is a timing approximation for studying cache traffic. Invalidation
 has no separate message latency or acknowledgement, and the issuing core
 does not wait for an LLC acknowledgement. The model omits MESI ownership
 states, interconnect contention beyond existing queues, instruction-cache
-invalidation and architectural memory ordering. It does not use returned
-data to reconstruct program values. Avoid using it to validate synchronization
+invalidation and the full architectural memory model. The
+[core ordering option](arm64.md#ordering-and-multiple-cores) separately
+controls issue stalls and reservations for recorded atomic operations.
+Replay does not use returned data to reconstruct program values. Avoid using it to validate synchronization
 correctness or infer a particular processor's coherence latency.
 
 The C++ test tags `[trace-pa]` and `[trace-sharing]` cover translation,

@@ -96,6 +96,12 @@ reserves `pair_agu_cost` AGU ports together and counts as one instruction
 against `execute_width`. The cost must be 1 or 2 and cannot exceed `agu.ports`.
 Set it to 1 when exploring a single AGU.
 
+The independent per-core options `use_trace_pa` and `ordering` default to true.
+The first selects guest physical addresses where available. The second models
+ordering stalls for recognized A64 opcodes. `mmio_latency` adds 100 cycles by
+default for device accesses. See the [AArch64 guide](../docs/arm64.md) for the
+page-size settings, per-core overrides and counter definitions.
+
 
 ## Native memory example
 

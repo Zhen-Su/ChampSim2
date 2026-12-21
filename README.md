@@ -39,8 +39,21 @@ $ make
 
 There is no JSON configuration script. The simulated machine's *shape* -- which
 caches exist and how they are wired -- is C++ in `src/static_environment.cc`,
-and `NUM_CPUS`, `BLOCK_SIZE` and `PAGE_SIZE` are in `inc/defs.h`. Changing
-either is a code edit and a rebuild; multi-core is a separate binary by design.
+and `NUM_CPUS`, `BLOCK_SIZE` and `PAGE_SIZE` are set in `inc/defs.h`.
+Rebuild with `CPPFLAGS=-DCHAMPSIM_CORE_COUNT=2` for two cores or
+`CPPFLAGS=-DCHAMPSIM_PAGE_SIZE=16384` for 16 KiB pages. The default is
+one core with 4 KiB pages.
+
+# AArch64
+
+The [AArch64 guide](docs/arm64.md) covers [QEMU capture and conversion](tracer/qemu/README.md),
+the [example core](configs/arm64.toml), [controlled comparisons](tools/autochamp/arm64.toml)
+and [hardware calibration](tools/arm64-calibration/README.md).
+For an existing converted v2 trace, run
+
+```bash
+bin/champsim --trace-version 2 --config configs/arm64.toml -w 1000 -i 10000 -- trace_vcpu0.champsim2.zst
+```
 
 # Download SPEC CPU 2026 traces
 
