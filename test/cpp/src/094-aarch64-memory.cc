@@ -42,6 +42,54 @@ input_instr_v2 arm_access(uint64_t va, uint64_t pa, uint8_t width, bool store = 
 }
 } // namespace
 
+TEST_CASE_METHOD(memory_core, "A64 early load overlaps AGU work with queue admission only on ordinary loads")
+{
+  champsim::runtime_config cfg;
+  cfg.set("test.aarch64.enabled=true");
+  auto raw = arm_access(0x1000, 0x2000, 8);
+  auto* meta = raw.source_memory_value[0] + champsim::TRACE_AARCH64_METADATA_OFFSET;
+  meta[0] = 0x20;
+  meta[2] = 0x40;
+  meta[3] = 0xf9; // LDR X0, [X1]
+
+  bool expect_early = false;
+  bool expect_request = false;
+  SECTION("Default queue timing") {}
+  SECTION("Load enters the data queue during a one-cycle AGU operation") {
+    cfg.set("test.aarch64.early_load=true");
+    expect_early = true;
+    expect_request = true;
+  }
+  SECTION("A longer AGU still waits until its last cycle") {
+    cfg.set("test.aarch64.early_load=true");
+    cfg.set("test.aarch64.agu.latency=2");
+    expect_early = true;
+  }
+  SECTION("An acquire retains normal timing") {
+    cfg.set("test.aarch64.early_load=true");
+    meta[1] = 0xfc;
+    meta[2] = 0xdf;
+    meta[3] = 0xc8; // LDAR X0, [X1]
+  }
+  SECTION("A device access never enters the L1D") {
+    cfg.set("test.aarch64.early_load=true");
+    meta[6] = 1;
+  }
+  SECTION("A load with no opcode metadata keeps its original timing") {
+    cfg.set("test.aarch64.early_load=true");
+    raw.reserved[1] = champsim::TRACE_FEATURE_AARCH64;
+  }
+  core.arm_execution.configure(cfg, "test");
+  auto& load = enqueue(raw);
+  core.do_execution(load);
+  REQUIRE(core.LQ[0].has_value());
+  CHECK(core.LQ[0]->early_load == expect_early);
+  CHECK((core.LQ[0]->ready_time < load.ready_time) == expect_early);
+  core.operate_lsq();
+  CHECK(bus.RQ.empty() == !expect_request);
+  CHECK_FALSE(load.completed);
+}
+
 TEST_CASE_METHOD(memory_core, "An A64 load crossing a line waits for both physical blocks")
 {
   auto& load = enqueue(arm_access(0x1038, 0x3038, 16));

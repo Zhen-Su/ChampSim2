@@ -41,6 +41,10 @@ private:
   const champsim::data::bytes physical_capacity;
 
 public:
+  // Nonzero reserves [0, synthetic_base) exclusively for traced guest RAM.
+  const uint64_t synthetic_base;
+  void validate_trace_pa(champsim::address pa, unsigned width) const;
+
   const champsim::chrono::clock::duration minor_fault_penalty;
   const std::size_t pt_levels;
   const pte_entry pte_page_size; // Size of a PTE page
@@ -72,7 +76,7 @@ public:
   VirtualMemory(champsim::data::bytes page_table_page_size, std::size_t page_table_levels, champsim::chrono::clock::duration minor_penalty,
                 champsim::data::bytes physical_capacity_);
   VirtualMemory(champsim::data::bytes page_table_page_size, std::size_t page_table_levels, champsim::chrono::clock::duration minor_penalty,
-                champsim::data::bytes physical_capacity_, std::optional<uint64_t> randomization_seed_);
+                champsim::data::bytes physical_capacity_, std::optional<uint64_t> randomization_seed_, uint64_t synthetic_base_ = 0);
 
   // Compatibility overloads for callers that own a legacy memory controller.
   VirtualMemory(champsim::data::bytes page_table_page_size, std::size_t page_table_levels, champsim::chrono::clock::duration minor_penalty,

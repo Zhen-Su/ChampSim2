@@ -85,16 +85,61 @@ with an interval of three allow two starts every three cycles. The core's
 | `agu` | Any recorded memory access, including vector loads and stores. Latency covers address generation before memory service. |
 | `multiply` | Integer three-source multiply family, including MUL, MADD and MSUB |
 | `divide` | Integer SDIV and UDIV |
-| `fp` | Scalar floating-point operations, including FDIV |
-| `simd` | Remaining Advanced SIMD and floating-point encodings |
+| `fp` | Scalar floating-point operations, including the scalar specializations below |
+| `simd` | Advanced SIMD and remaining floating-point encodings |
 | `integer` | Other instructions, including branches and unclassified opcodes |
 
-The classifier uses broad [A64 opcode groups](https://github.com/qemu/qemu/blob/master/target/arm/tcg/a64.decode).
-It has no separate SVE/SME timing, dynamic divide latency or shared execution
-ports across groups. A register-pair memory instruction such as LDP or STP
+The classifier uses [A64 opcode groups](https://github.com/qemu/qemu/blob/master/target/arm/tcg/a64.decode).
+The following optional groups support H, S and D forms with one timing
+per group. SVE/SME timing and operand-dependent latency remain outside
+this model.
+
+| Parent | Optional groups | Instructions |
+| --- | --- | --- |
+| `fp` | `fp_multiply`, `fp_divide`, `fp_sqrt` | Scalar FMUL, FDIV and FSQRT |
+| `fp` | `fp_fma` | FMADD, FMSUB, FNMADD and FNMSUB |
+| `simd` | `simd_fp_add`, `simd_fp_multiply` | Vector FADD/FSUB and FMUL |
+| `simd` | `simd_divide`, `simd_sqrt` | Vector FDIV and FSQRT |
+| `simd` | `simd_fma` | FMLA and FMLS |
+
+Each subgroup inherits its parent's latency unless changed. The default
+`ports = 0` shares the parent's queue and issue interval. Leave the
+subgroup's own `initiation_interval` at its default of 1 in that mode.
+Setting a positive port count allocates an independent queue and activates
+the subgroup's own interval. Advanced SIMD FMUL and FMLA/FMLS by indexed
+element use the SIMD groups even when writing a scalar result.
+
+Set `ooo_cpu.cpu0.aarch64.fp_simd_ports` to a positive number to restrict
+combined FP and SIMD starts in a cycle. Zero leaves the queues independent.
+For example, this overlay reserves one divider and limits all FP and
+SIMD operations together to two starts per cycle.
+
+```toml
+[ooo_cpu.cpu0.aarch64]
+fp_simd_ports = 2
+
+[ooo_cpu.cpu0.aarch64.fp_divide]
+latency = 10
+initiation_interval = 3
+ports = 1
+```
+
+Use the [native calibration and replay tools](../tools/arm64-calibration/README.md)
+to estimate and check these settings on a target CPU.
+
+A register-pair memory instruction such as LDP or STP
 reserves `pair_agu_cost` AGU ports together and counts as one instruction
 against `execute_width`. The cost must be 1 or 2 and cannot exceed `agu.ports`.
 Set it to 1 when exploring a single AGU.
+
+`ooo_cpu.cpu0.aarch64.early_load` defaults to false. Enable it with the
+execution model to admit ordinary loads to the data cache queue in the
+final AGU cycle. Without overlap, a load enters the queue on the cycle
+after the address becomes ready. This changes the earliest queue entry
+by two cycles. It preserves load queue bandwidth, store dependencies,
+cache response timing and full AGU latency for register writeback.
+It does not accelerate MMIO, atomic operations, acquire/exclusive loads,
+warmup or instructions without an A64 opcode.
 
 The independent per-core options `use_trace_pa` and `ordering` default to true.
 The first selects guest physical addresses where available. The second models

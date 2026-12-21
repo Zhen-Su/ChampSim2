@@ -33,6 +33,7 @@
 #include "event_listeners.h"
 #include "instruction.h"
 #include "util/span.h"
+#include "vmem.h"
 
 long O3_CPU::operate()
 {
@@ -181,6 +182,16 @@ bool O3_CPU::do_predict_branch(ooo_model_instr& arch_instr)
 
 bool O3_CPU::do_init_instruction(ooo_model_instr& arch_instr)
 {
+  // Validate before DIB hits or store forwarding can bypass the cache path.
+  if (trace_vmem != nullptr && use_trace_pa) {
+    if (arch_instr.arm_fetch_physical)
+      trace_vmem->validate_trace_pa(arch_instr.arm_fetch_pa, 4);
+    for (const auto& fragment : arch_instr.arm_memory.fragments) {
+      if (fragment.physical && !fragment.io)
+        trace_vmem->validate_trace_pa(fragment.pa, fragment.width);
+    }
+  }
+
   // fast warmup eliminates register dependencies between instructions branch predictor, cache contents, and prefetchers are still warmed up
   if (warmup) {
     arch_instr.source_registers.clear();
@@ -567,9 +578,14 @@ void O3_CPU::do_execution(ooo_model_instr& instr)
 
   // Mark LQ entries as ready to translate
   if (!std::empty(instr.source_memory)) {
+    // A pipelined load can enter the L1D queue during the last AGU
+    // cycle. Keep the full AGU latency for base writeback and completion.
+    const bool early = !warmup && instr.arm_metadata && arm_execution.early_load() && instr.destination_memory.empty() &&
+                       champsim::aarch64::decode_order(instr.arm_opcode) == champsim::aarch64::ordering::normal;
     for (auto& lq_entry : LQ) {
       if (lq_entry.has_value() && lq_entry->instr_id == instr.instr_id) {
-        lq_entry->ready_time = instr.ready_time;
+        lq_entry->early_load = early && !lq_entry->io;
+        lq_entry->ready_time = lq_entry->early_load ? instr.ready_time - clock_period : instr.ready_time;
       }
     }
   }
@@ -682,7 +698,7 @@ long O3_CPU::operate_lsq()
 
   for (auto& lq_entry : LQ) {
     if (load_bw.has_remaining() && lq_entry.has_value() && lq_entry->producer_id == std::numeric_limits<uint64_t>::max() && !lq_entry->fetch_issued
-        && lq_entry->ready_time < current_time) {
+        && (lq_entry->ready_time < current_time || (lq_entry->early_load && lq_entry->ready_time == current_time))) {
       if (lq_entry->io) {
         lq_entry->finish(ROB.begin(), ROB.end());
         lq_entry.reset();

@@ -258,7 +258,7 @@ champsim::static_environment::static_environment(const runtime_config& cfg)
       memory(make_memory_backend(cfg, {&channels.at(llc_to_dram_chan(defs::num_cpus))})),
       vmem(champsim::data::bytes{configured_pte_page_size(cfg)}, configured_levels(cfg),
            time_quantum(cfg, memory->clocked_component().clock_period) * cfg.value<champsim::chrono::picoseconds::rep>("vmem.minor_fault_penalty", 200),
-           memory->size(), randomization(cfg))
+           memory->size(), randomization(cfg), cfg.value<uint64_t>("vmem.synthetic_base", 0))
 {
   ptws.reserve(defs::num_cpus);
   for (std::size_t cpu = 0; cpu < defs::num_cpus; ++cpu) {
@@ -485,6 +485,8 @@ champsim::static_environment::static_environment(const runtime_config& cfg)
                            .dib_inorder_width(champsim::bandwidth::maximum_type{cfg.positive_value<long>(key + ".dib.inorder_width", 5)})
                            .dib_hit_buffer_size(cfg.positive_value<std::size_t>(key + ".dib.hit_buffer_size", 32)));
     cores.back().use_trace_pa = cfg.value<bool>(key + ".aarch64.use_trace_pa", true);
+    if (vmem.synthetic_base != 0)
+      cores.back().trace_vmem = &vmem;
     cores.back().mmio_latency = cfg.value<unsigned>(key + ".aarch64.mmio_latency", 100);
     cores.back().arm_execution.configure(cfg, key);
     cores.back().arm_ordering = cfg.value<bool>(key + ".aarch64.ordering", true);

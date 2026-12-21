@@ -1,5 +1,6 @@
 #include <catch.hpp>
 #include <cstdint>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 
@@ -29,7 +30,7 @@ TEST_CASE("AArch64 execution timing defaults to a bypass and advertises every kn
   CHECK(model.latency(udiv, false) == 0);
   CHECK(model.issue(udiv, 0, false));
   CHECK(model.issue(udiv, 0, false));
-  CHECK(cfg.consulted().size() == 20); // enabled, pair_agu_cost and six groups of three
+  CHECK(cfg.consulted().size() == 49); // four controls, six base groups and nine optional subgroups
 }
 
 TEST_CASE_METHOD(arm_execution, "AArch64 execution uses independent latency settings for all six groups")
@@ -52,9 +53,90 @@ TEST_CASE_METHOD(arm_execution, "AArch64 execution uses independent latency sett
   CHECK(model.latency(scalar_fadd, false) == 5);
   CHECK(model.latency(0x1f020c20, false) == 5); // FMADD S0,S1,S2,S3
   CHECK(model.latency(vector_add, false) == 6);
+  CHECK(model.latency(0x2518e3e0, false) == 6); // PTRUE P0.B
+  CHECK(model.latency(0xa540a000, true) == 7);  // LD1W captured a memory operand
   CHECK(model.latency(ldr, true) == 7);
   CHECK(model.latency(ldp_q, true) == 7);
   CHECK(model.latency(0, true) == 7);
+}
+
+TEST_CASE_METHOD(arm_execution, "AArch64 FP subgroups inherit both latency and shared ports unless specialized")
+{
+  cfg.set("ooo_cpu.cpu0.aarch64.fp.ports=1");
+  cfg.set("ooo_cpu.cpu0.aarch64.fp.latency=8");
+  cfg.set("ooo_cpu.cpu0.aarch64.fp.initiation_interval=3");
+  cfg.set("ooo_cpu.cpu0.aarch64.fp_divide.latency=16");
+  cfg.set("ooo_cpu.cpu0.aarch64.simd.ports=1");
+  configure();
+  CHECK(model.latency(0x1e61c020, false) == 8);
+  CHECK(model.latency(0x1e621820, false) == 16);
+  CHECK(model.issue(0x1e621820, 0, false));
+  CHECK_FALSE(model.issue(scalar_fadd, 1, false));
+  CHECK_FALSE(model.issue(0x1f020c20, 2, false));
+  CHECK(model.issue(0x1f020c20, 3, false));
+  CHECK(model.issue(0x4e62cc20, 3, false));
+  CHECK_FALSE(model.issue(vector_add, 3, false));
+}
+
+TEST_CASE_METHOD(arm_execution, "AArch64 extended FP and Advanced SIMD timings classify ordinary and indexed forms")
+{
+  cfg.set("ooo_cpu.cpu0.aarch64.fp_multiply.latency=5");
+  cfg.set("ooo_cpu.cpu0.aarch64.fp_divide.latency=6");
+  cfg.set("ooo_cpu.cpu0.aarch64.fp_sqrt.latency=7");
+  cfg.set("ooo_cpu.cpu0.aarch64.fp_fma.latency=8");
+  cfg.set("ooo_cpu.cpu0.aarch64.simd_fp_add.latency=9");
+  cfg.set("ooo_cpu.cpu0.aarch64.simd_fp_multiply.latency=10");
+  cfg.set("ooo_cpu.cpu0.aarch64.simd_divide.latency=11");
+  cfg.set("ooo_cpu.cpu0.aarch64.simd_sqrt.latency=12");
+  cfg.set("ooo_cpu.cpu0.aarch64.simd_fma.latency=13");
+  configure();
+  CHECK(cfg.unconsulted_keys().empty());
+  // Encodings assembled for Armv8.2-A + FP16. Include H/S/D, 64- and
+  // 128-bit vectors and examples outside each special encoding group.
+  const auto check_group = [this](unsigned cycles, std::initializer_list<uint32_t> words) {
+    for (const auto opcode : words) {
+      CAPTURE(opcode);
+      CHECK(model.latency(opcode, false) == cycles);
+      CHECK(model.latency(opcode, true) == 1); // a recorded memory access still gets AGU timing
+    }
+  };
+  check_group(5, {0x1e220820, 0x1e620820, 0x1ee20820});                                                  // FMUL
+  check_group(6, {0x1e221820, 0x1e621820, 0x1ee21820});                                                  // FDIV
+  check_group(7, {0x1e21c020, 0x1e61c020, 0x1ee1c020});                                                  // FSQRT
+  check_group(8, {0x1f020c20, 0x1f428c20, 0x1f220c20, 0x1f628c20, 0x1fc20c20});                          // FMADD, FMSUB, FNMADD, FNMSUB
+  check_group(9, {0x0e22d420, 0x4ea2d420, 0x4e62d420, 0x4ee2d420, 0x4e421420, 0x4ec21420});              // FADD, FSUB
+  check_group(10, {0x6e22dc20, 0x6e62dc20, 0x6e421c20, 0x4fc29820, 0x0fa29020, 0x0f329020, 0x5f829820}); // FMUL
+  check_group(11, {0x6e22fc20, 0x6e62fc20, 0x6e423c20});                                                 // FDIV
+  check_group(12, {0x6ea1f820, 0x6ee1f820, 0x6ef9f820});                                                 // FSQRT
+  check_group(13, {0x4e22cc20, 0x4ea2cc20, 0x4e62cc20, 0x4ee2cc20, 0x4e420c20, 0x4ec20c20, 0x4f821820, 0x4fc25820, 0x4f321820, 0x5fc21820}); // FMLA, FMLS
+  check_group(4, {scalar_fadd, 0x1e622820});                                                                                                 // scalar FADD
+  check_group(3, {vector_add, 0x4e62f420, 0x4ee2f420, 0x6ee1d820, 0x4ee1d820, 0x4e62dc20, 0x6e62d420, 0x6f820820});                          // other SIMD
+}
+
+TEST_CASE_METHOD(arm_execution, "AArch64 FP and SIMD reservations enforce a combined limit without leaking port capacity")
+{
+  cfg.set("ooo_cpu.cpu0.aarch64.fp_simd_ports=2");
+  cfg.set("ooo_cpu.cpu0.aarch64.fp_divide.ports=1");
+  cfg.set("ooo_cpu.cpu0.aarch64.fp_divide.initiation_interval=8");
+  cfg.set("ooo_cpu.cpu0.aarch64.simd_fma.ports=1");
+  cfg.set("ooo_cpu.cpu0.aarch64.simd_fma.initiation_interval=4");
+  configure();
+  CHECK(model.issue(0x1e621820, 0, false));
+  CHECK_FALSE(model.issue(0x1e621820, 0, false)); // local rejection keeps one shared slot
+  CHECK(model.issue(scalar_fadd, 0, false));
+  CHECK_FALSE(model.issue(0x4e62cc20, 0, false)); // shared rejection keeps FMLA free
+  CHECK(model.issue(ldr, 0, true));
+  CHECK(model.issue(add, 0, false));
+  CHECK(model.issue(0x4e62cc20, 1, false));
+  CHECK(model.issue(vector_add, 1, false));
+  CHECK_FALSE(model.issue(scalar_fadd, 1, false));
+  CHECK_FALSE(model.issue(0x4e62cc20, 4, false));
+  CHECK(model.issue(0x4e62cc20, 5, false));
+  CHECK_FALSE(model.issue(0x1e621820, 7, false));
+  CHECK(model.issue(0x1e621820, 8, false));
+  CHECK(model.issue(scalar_fadd, 8, false));
+  configure();
+  CHECK(model.issue(0x1e621820, 8, false));
 }
 
 TEST_CASE_METHOD(arm_execution, "AArch64 initiation intervals are per port and independent of latency")
@@ -103,8 +185,9 @@ TEST_CASE_METHOD(arm_execution, "AArch64 pair cost can be reduced on a single AG
 
 TEST_CASE_METHOD(arm_execution, "AArch64 execution rejects impossible reservations and nonpositive timings")
 {
-  const auto invalid = GENERATE("pair_agu_cost=0", "pair_agu_cost=3", "agu.ports=1", "simd.ports=0", "fp.latency=0", "integer.initiation_interval=-1",
-                                "multiply.ports=65536", "divide.initiation_interval=0");
+  const auto invalid =
+      GENERATE("pair_agu_cost=0", "pair_agu_cost=3", "agu.ports=1", "simd.ports=0", "fp.latency=0", "integer.initiation_interval=-1", "multiply.ports=65536",
+               "divide.initiation_interval=0", "fp_simd_ports=-1", "fp_divide.initiation_interval=8", "simd_fma.latency=0", "simd_sqrt.ports=65536");
   CAPTURE(invalid);
   cfg.set(std::string{"ooo_cpu.cpu0.aarch64."} + invalid);
   REQUIRE_THROWS_AS(configure(), std::runtime_error);

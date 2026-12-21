@@ -49,6 +49,7 @@
 #include "util/to_underlying.h"
 
 class CACHE;
+class VirtualMemory;
 class CacheBus
 {
   using channel_type = champsim::channel;
@@ -74,6 +75,7 @@ struct LSQ_ENTRY : champsim::program_ordered<LSQ_ENTRY> {
   bool io = false;
   bool partial_overlap = false;
   bool last_atomic_store = false;
+  bool early_load = false;
   champsim::address ip{};
   champsim::chrono::clock::time_point ready_time{champsim::chrono::clock::time_point::max()};
 
@@ -140,6 +142,7 @@ public:
   std::vector<std::optional<LSQ_ENTRY>> LQ;
   std::deque<LSQ_ENTRY> SQ;
   bool use_trace_pa = true;
+  const VirtualMemory* trace_vmem = nullptr;
   unsigned mmio_latency = 100;
   champsim::aarch64::execution_model arm_execution;
   bool arm_ordering = true;

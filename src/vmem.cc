@@ -36,9 +36,18 @@ champsim::data::bytes validated_pte_page_size(champsim::data::bytes value)
   return value;
 }
 
-champsim::data::bytes validated_physical_capacity(champsim::data::bytes value)
+champsim::data::bytes synthetic_capacity(champsim::data::bytes value, uint64_t base)
 {
+  // Bound the subtraction before converting the unsigned TOML setting to a
+  // signed byte count. Both memory backends must see addresses inside DRAM.
+  if (base != 0) {
+    if (base % PAGE_SIZE != 0 || value.count() <= 0 || base >= static_cast<uint64_t>(value.count()))
+      throw std::invalid_argument{"vmem.synthetic_base must be page-aligned and below the simulated DRAM capacity"};
+    value -= champsim::data::bytes{static_cast<champsim::data::bytes::rep>(base)};
+  }
   if (value <= 1_MiB || ((value - 1_MiB) / PAGE_SIZE).count() == 0) {
+    if (base != 0)
+      throw std::invalid_argument{"vmem.synthetic_base must leave at least 1 MiB plus one page for synthetic mappings"};
     throw std::invalid_argument{"virtual memory physical capacity must leave at least one allocatable page above 1 MiB"};
   }
   return value;
@@ -46,9 +55,10 @@ champsim::data::bytes validated_physical_capacity(champsim::data::bytes value)
 } // namespace
 
 VirtualMemory::VirtualMemory(champsim::data::bytes page_table_page_size, std::size_t page_table_levels, champsim::chrono::clock::duration minor_penalty,
-                             champsim::data::bytes physical_capacity_, std::optional<uint64_t> randomization_seed_)
-    : randomization_seed(randomization_seed_), physical_capacity(validated_physical_capacity(physical_capacity_)), minor_fault_penalty(minor_penalty),
-      pt_levels(page_table_levels), pte_page_size(validated_pte_page_size(page_table_page_size)),
+                             champsim::data::bytes physical_capacity_, std::optional<uint64_t> randomization_seed_, uint64_t synthetic_base_)
+    : randomization_seed(randomization_seed_), physical_capacity(synthetic_capacity(physical_capacity_, synthetic_base_)), synthetic_base(synthetic_base_),
+      minor_fault_penalty(minor_penalty), pt_levels(page_table_levels), pte_page_size(validated_pte_page_size(page_table_page_size)),
+      active_pte_page(champsim::address{synthetic_base}),
       next_pte_page(
           champsim::dynamic_extent{champsim::data::bits{LOG2_PAGE_SIZE}, champsim::data::bits{champsim::lg2(champsim::data::bytes{pte_page_size}.count())}}, 0)
 {
@@ -83,11 +93,21 @@ VirtualMemory::VirtualMemory(champsim::data::bytes page_table_page_size, std::si
 {
 }
 
+void VirtualMemory::validate_trace_pa(champsim::address pa, unsigned width) const
+{
+  const auto start = pa.to<uint64_t>();
+  if (synthetic_base != 0 && (start >= synthetic_base || width > synthetic_base - start)) {
+    throw std::runtime_error{fmt::format("guest PA {:#x} ({} bytes) exceeds the guest range below vmem.synthetic_base={:#x}. "
+                                         "increase the boundary and simulated DRAM capacity or disable address partitioning",
+                                         start, width, synthetic_base)};
+  }
+}
+
 void VirtualMemory::populate_pages()
 {
   ppage_free_list.resize(((physical_capacity - 1_MiB) / PAGE_SIZE).count());
-  champsim::page_number base_address =
-      champsim::page_number{champsim::lowest_address_for_size(std::max<champsim::data::mebibytes>(champsim::data::bytes{PAGE_SIZE}, 1_MiB))};
+  const auto reserved = std::max<champsim::data::mebibytes>(champsim::data::bytes{PAGE_SIZE}, 1_MiB);
+  champsim::page_number base_address{champsim::address{synthetic_base} + champsim::data::bytes{reserved}};
   for (auto it = ppage_free_list.begin(); it != ppage_free_list.end(); it++) {
     *it = base_address;
     base_address++;
@@ -115,6 +135,8 @@ uint64_t VirtualMemory::get_offset(champsim::page_number vaddr, std::size_t leve
 
 champsim::page_number VirtualMemory::ppage_front() const
 {
+  if (ppage_free_list.empty() && synthetic_base != 0)
+    throw std::runtime_error{"vmem.synthetic_base partition exhausted. Increase simulated DRAM capacity or lower the boundary above all guest addresses."};
   CHAMPSIM_ASSERT(available_ppages() > 0);
   return ppage_free_list.front();
 }
@@ -122,7 +144,7 @@ champsim::page_number VirtualMemory::ppage_front() const
 void VirtualMemory::ppage_pop()
 {
   ppage_free_list.pop_front();
-  if (available_ppages() == 0) {
+  if (available_ppages() == 0 && synthetic_base == 0) {
     fmt::print(stderr, "[VMEM] WARNING: Out of physical memory, freeing ppages\n");
     populate_pages();
     shuffle_pages();
@@ -133,7 +155,12 @@ std::size_t VirtualMemory::available_ppages() const { return (ppage_free_list.si
 
 std::pair<champsim::page_number, champsim::chrono::clock::duration> VirtualMemory::va_to_pa(uint32_t cpu_num, champsim::page_number vaddr, uint16_t asid)
 {
-  auto [ppage, fault] = vpage_to_ppage_map.try_emplace({cpu_num, asid, vaddr}, ppage_front());
+  const auto key = std::tuple{cpu_num, asid, vaddr};
+  if (ppage_free_list.empty()) {
+    if (auto it = vpage_to_ppage_map.find(key); it != vpage_to_ppage_map.end())
+      return {it->second, champsim::chrono::clock::duration::zero()};
+  }
+  auto [ppage, fault] = vpage_to_ppage_map.try_emplace(key, ppage_front());
 
   // this vpage doesn't yet have a ppage mapping
   if (fault) {
@@ -153,13 +180,19 @@ std::pair<champsim::address, champsim::chrono::clock::duration> VirtualMemory::g
                                                                                      uint16_t asid)
 {
   champsim::dynamic_extent pte_table_entry_extent{champsim::address::bits, shamt(level + 1)};
-  auto [ppage, fault] = page_table.try_emplace({cpu_num, asid, level, champsim::address_slice{pte_table_entry_extent, vaddr}},
-                                             champsim::splice(active_pte_page, next_pte_page));
+  const auto key = std::tuple{cpu_num, asid, level, champsim::address_slice{pte_table_entry_extent, vaddr}};
+  // With a hard upper bound, acquire the next table frame on first use.
+  // Using the last slot or revisiting an existing PTE must still succeed.
+  if (synthetic_base != 0 && !page_table.empty() && next_pte_page.to<uint64_t>() == 0 && page_table.find(key) == page_table.end()) {
+    active_pte_page = ppage_front();
+    ppage_pop();
+  }
+  auto [ppage, fault] = page_table.try_emplace(key, champsim::splice(active_pte_page, next_pte_page));
 
   // this PTE doesn't yet have a mapping
   if (fault) {
     next_pte_page++;
-    if (champsim::page_offset{next_pte_page} == champsim::page_offset{0}) {
+    if (synthetic_base == 0 && champsim::page_offset{next_pte_page} == champsim::page_offset{0}) {
       active_pte_page = ppage_front();
       ppage_pop();
     }
