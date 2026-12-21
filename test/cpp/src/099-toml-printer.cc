@@ -53,6 +53,7 @@ TEST_CASE("An empty core emits every key with a nan for each undefined ratio")
                                     "branch_direct_call = 0",
                                     "branch_indirect_call = 0",
                                     "branch_return = 0",
+                                    "branch_other = 0",
                                     "",
                                     "[core.cpu0.executed]",
                                     "branch_direct_jump = 0",
@@ -60,7 +61,8 @@ TEST_CASE("An empty core emits every key with a nan for each undefined ratio")
                                     "branch_conditional = 0",
                                     "branch_direct_call = 0",
                                     "branch_indirect_call = 0",
-                                    "branch_return = 0"};
+                                    "branch_return = 0",
+                                    "branch_other = 0"};
 
   REQUIRE_THAT(champsim::toml_printer::format(given, "core.cpu0"), Catch::Matchers::RangeEquals(expected));
 }

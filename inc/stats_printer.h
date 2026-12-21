@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include <array>
+#include <cstddef>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -27,6 +29,23 @@
 
 namespace champsim
 {
+namespace stats
+{
+// The CPU counts NOT_BRANCH too. Report every branch class, including
+// BRANCH_OTHER, so mispredict penalties and their denominators agree.
+inline constexpr std::array reported_branch_types{BRANCH_DIRECT_JUMP, BRANCH_INDIRECT, BRANCH_CONDITIONAL, BRANCH_DIRECT_CALL,
+                                                   BRANCH_INDIRECT_CALL, BRANCH_RETURN, BRANCH_OTHER};
+static_assert(reported_branch_types.size() == branch_type_names.size() && branch_type_names.size() == static_cast<std::size_t>(NOT_BRANCH));
+
+inline long long branch_total(const event_counter<branch_type>& counts)
+{
+  long long total = 0;
+  for (auto type : reported_branch_types)
+    total += counts.value_or(type, 0);
+  return total;
+}
+} // namespace stats
+
 class plain_printer
 {
   std::ostream& stream;

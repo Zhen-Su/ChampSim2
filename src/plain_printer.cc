@@ -15,7 +15,6 @@
  */
 
 #include <cmath>
-#include <numeric>
 #include <ratio>
 #include <string_view> // for string_view
 #include <utility>
@@ -40,12 +39,8 @@ auto print_ratio(N num, D denom)
 
 std::vector<std::string> champsim::plain_printer::format(O3_CPU::stats_type stats)
 {
-  constexpr std::array types{branch_type::BRANCH_DIRECT_JUMP, branch_type::BRANCH_INDIRECT,      branch_type::BRANCH_CONDITIONAL,
-                             branch_type::BRANCH_DIRECT_CALL, branch_type::BRANCH_INDIRECT_CALL, branch_type::BRANCH_RETURN};
-  auto total_branch = std::ceil(
-      std::accumulate(std::begin(types), std::end(types), 0LL, [tbt = stats.total_branch_types](auto acc, auto next) { return acc + tbt.value_or(next, 0); }));
-  auto total_mispredictions = std::ceil(
-      std::accumulate(std::begin(types), std::end(types), 0LL, [btm = stats.branch_type_misses](auto acc, auto next) { return acc + btm.value_or(next, 0); }));
+  const auto total_branch = champsim::stats::branch_total(stats.total_branch_types);
+  const auto total_mispredictions = champsim::stats::branch_total(stats.branch_type_misses);
 
   std::vector<std::string> lines{};
   lines.push_back(fmt::format("{} cumulative IPC: {} instructions: {} cycles: {}", stats.name, ::print_ratio(stats.instrs(), stats.cycles()), stats.instrs(),
@@ -71,7 +66,7 @@ std::vector<std::string> champsim::plain_printer::format(O3_CPU::stats_type stat
                               ::print_ratio(stats.cycles_on_wrong_path, total_mispredictions)));
 
   lines.emplace_back("Branch type MPKI");
-  for (auto idx : types) {
+  for (auto idx : champsim::stats::reported_branch_types) {
     lines.push_back(fmt::format("{}: {}", branch_type_names.at(champsim::to_underlying(idx)),
                                 ::print_ratio(std::kilo::num * stats.branch_type_misses.value_or(idx, 0), stats.instrs())));
   }
@@ -85,7 +80,7 @@ std::vector<std::string> champsim::plain_printer::format(O3_CPU::stats_type stat
   // but up to 37.6%. Emitting the counts here makes the ratio exact and removes
   // the second source entirely.
   lines.emplace_back("Branch type executed");
-  for (auto idx : types) {
+  for (auto idx : champsim::stats::reported_branch_types) {
     lines.push_back(fmt::format("{}: {}", branch_type_names.at(champsim::to_underlying(idx)), stats.total_branch_types.value_or(idx, 0)));
   }
 

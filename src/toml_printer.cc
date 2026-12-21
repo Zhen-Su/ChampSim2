@@ -20,7 +20,6 @@
 #include <cmath>
 #include <iterator>
 #include <limits>
-#include <numeric>
 #include <ratio>
 #include <string>
 #include <string_view>
@@ -34,9 +33,6 @@
 namespace
 {
 using entry = std::pair<std::string, std::string>;
-
-constexpr std::array branch_types{branch_type::BRANCH_DIRECT_JUMP, branch_type::BRANCH_INDIRECT,      branch_type::BRANCH_CONDITIONAL,
-                                  branch_type::BRANCH_DIRECT_CALL, branch_type::BRANCH_INDIRECT_CALL, branch_type::BRANCH_RETURN};
 
 constexpr std::array access_types{access_type::LOAD, access_type::RFO, access_type::PREFETCH, access_type::WRITE, access_type::TRANSLATION};
 
@@ -204,10 +200,8 @@ void emit_table(std::vector<std::string>& lines, std::string_view path, const st
 
 std::vector<std::string> champsim::toml_printer::format(O3_CPU::stats_type stats, std::string_view path)
 {
-  const auto total_branches = std::accumulate(std::begin(branch_types), std::end(branch_types), 0LL,
-                                              [tbt = stats.total_branch_types](auto acc, auto next) { return acc + tbt.value_or(next, 0); });
-  const auto total_mispredicts = std::accumulate(std::begin(branch_types), std::end(branch_types), 0LL,
-                                                 [btm = stats.branch_type_misses](auto acc, auto next) { return acc + btm.value_or(next, 0); });
+  const auto total_branches = champsim::stats::branch_total(stats.total_branch_types);
+  const auto total_mispredicts = champsim::stats::branch_total(stats.branch_type_misses);
 
   std::vector<std::string> lines{};
   emit_table(lines, path,
@@ -231,7 +225,7 @@ std::vector<std::string> champsim::toml_printer::format(O3_CPU::stats_type stats
 
   std::vector<entry> mispredicts{};
   std::vector<entry> executed{};
-  for (auto type : branch_types) {
+  for (auto type : champsim::stats::reported_branch_types) {
     const auto name = to_lower(branch_type_names.at(champsim::to_underlying(type)));
     mispredicts.emplace_back(name, fmt::format("{}", stats.branch_type_misses.value_or(type, 0)));
     executed.emplace_back(name, fmt::format("{}", stats.total_branch_types.value_or(type, 0)));
