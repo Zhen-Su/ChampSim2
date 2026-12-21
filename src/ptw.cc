@@ -50,7 +50,11 @@ PageTableWalker::PageTableWalker(champsim::ptw_builder b)
   std::sort(std::begin(local_pscl_dims), std::end(local_pscl_dims), std::greater{});
 
   for (auto [level, sets, ways] : local_pscl_dims) {
-    pscl.emplace_back(sets, ways, pscl_indexer{b.m_vmem->shamt(level)}, pscl_indexer{b.m_vmem->shamt(level)});
+    // The default builder supplies levels 5..2 even for shorter page tables.
+    if (level > 1 && level <= vmem->pt_levels) {
+      pscl_levels.push_back(level);
+      pscl.emplace_back(sets, ways, pscl_indexer{vmem->shamt(level)}, pscl_tagger{vmem->shamt(level)});
+    }
   }
 }
 
@@ -64,15 +68,23 @@ PageTableWalker::mshr_type::mshr_type(const request_type& req, std::size_t level
 
 auto PageTableWalker::handle_read(const request_type& handle_pkt, channel_type* ul) -> std::optional<mshr_type>
 {
-  pscl_entry walk_init = {handle_pkt.v_address, CR3_addr, std::size(pscl)};
-  std::vector<std::optional<pscl_entry>> pscl_hits;
-  std::transform(std::begin(pscl), std::end(pscl), std::back_inserter(pscl_hits), [walk_init](auto& x) { return x.check_hit(walk_init); });
-  walk_init =
-      std::accumulate(std::begin(pscl_hits), std::end(pscl_hits), std::optional<pscl_entry>(walk_init), [](auto x, auto& y) { return y.value_or(*x); }).value();
+  const auto asid = champsim::asid_value(handle_pkt.asid);
+  const auto root = vmem->get_pte_pa(handle_pkt.cpu, champsim::page_number{}, vmem->pt_levels, asid).first;
+  // A cold walk starts at the root, irrespective of how many optional PSCLs
+  // are enabled. translation_level counts steps remaining *after* this read.
+  pscl_entry walk_init{handle_pkt.address, root, vmem->pt_levels - 1, handle_pkt.cpu, asid};
+  auto offset_level = vmem->pt_levels;
+  for (auto& cache : pscl) {
+    if (auto hit = cache.check_hit(walk_init); hit.has_value()) {
+      walk_init.ptw_addr = hit->ptw_addr;
+      walk_init.level = hit->level;
+      offset_level = hit->level;
+    }
+  }
 
   champsim::address_slice walk_offset{
       champsim::dynamic_extent{champsim::data::bits{LOG2_PAGE_SIZE}, champsim::data::bits{champsim::lg2(pte_entry::byte_multiple)}},
-      vmem->get_offset(handle_pkt.address, walk_init.level)};
+      vmem->get_offset(handle_pkt.address, offset_level)};
 
   mshr_type fwd_mshr{handle_pkt, walk_init.level};
   fwd_mshr.address = champsim::address{champsim::splice(champsim::page_number{walk_init.ptw_addr}, champsim::page_offset{walk_offset})};
@@ -98,8 +110,11 @@ auto PageTableWalker::handle_fill(const mshr_type& fill_mshr) -> std::optional<m
                current_time.time_since_epoch() / clock_period);
   }
 
-  const auto pscl_idx = std::size(pscl) - fill_mshr.translation_level;
-  pscl.at(pscl_idx).fill({fill_mshr.v_address, *fill_mshr.data, fill_mshr.translation_level});
+  auto level = std::find(pscl_levels.begin(), pscl_levels.end(), fill_mshr.translation_level + 1);
+  if (level != pscl_levels.end()) {
+    pscl.at(static_cast<std::size_t>(std::distance(pscl_levels.begin(), level)))
+        .fill({fill_mshr.v_address, *fill_mshr.data, fill_mshr.translation_level, fill_mshr.cpu, champsim::asid_value(fill_mshr.asid)});
+  }
 
   mshr_type fwd_mshr = fill_mshr;
   fwd_mshr.address = *fill_mshr.data;
@@ -149,7 +164,8 @@ long PageTableWalker::operate()
   auto [complete_begin, complete_end] = champsim::get_span_p(std::cbegin(completed), std::cend(completed), fill_bw, is_ready);
   std::for_each(complete_begin, complete_end, [](auto& mshr_entry) {
     for (auto ret : mshr_entry.to_return) {
-      ret->emplace_back(mshr_entry.v_address, mshr_entry.v_address, *mshr_entry.data, mshr_entry.pf_metadata, mshr_entry.instr_depend_on_me);
+      ret->emplace_back(mshr_entry.v_address, mshr_entry.v_address, *mshr_entry.data, mshr_entry.pf_metadata, mshr_entry.instr_depend_on_me, mshr_entry.cpu,
+                        mshr_entry.asid);
     }
   });
   fill_bw.consume(std::distance(complete_begin, complete_end));
@@ -201,7 +217,7 @@ long PageTableWalker::operate_fixed()
   while (fill_bw.has_remaining() && !completed.empty() && completed.front().data.is_ready_at(current_time)) {
     const auto& entry = completed.front();
     for (auto* ret : entry.to_return) {
-      ret->emplace_back(entry.v_address, entry.v_address, *entry.data, entry.pf_metadata, entry.instr_depend_on_me);
+      ret->emplace_back(entry.v_address, entry.v_address, *entry.data, entry.pf_metadata, entry.instr_depend_on_me, entry.cpu, entry.asid);
     }
     completed.pop_front();
     fill_bw.consume();
@@ -218,7 +234,7 @@ long PageTableWalker::operate_fixed()
       mshr_type entry{packet, 0};
       entry.v_address = packet.address;
       // The configured delay replaces the minor-fault penalty as well as the walk.
-      const auto physical_page = vmem->va_to_pa(packet.cpu, champsim::page_number{packet.address}).first;
+      const auto physical_page = vmem->va_to_pa(packet.cpu, champsim::page_number{packet.address}, champsim::asid_value(packet.asid)).first;
       entry.data = champsim::waitable{champsim::address{physical_page}, current_time + delay};
       if (packet.response_requested) {
         entry.to_return = {&ul->returned};
@@ -234,7 +250,8 @@ long PageTableWalker::operate_fixed()
 void PageTableWalker::finish_packet(const response_type& packet)
 {
   auto finish_step = [this](auto mshr_entry) {
-    auto [ppage, penalty] = this->vmem->get_pte_pa(mshr_entry.cpu, champsim::page_number{mshr_entry.v_address}, mshr_entry.translation_level);
+    auto [ppage, penalty] = this->vmem->get_pte_pa(mshr_entry.cpu, champsim::page_number{mshr_entry.v_address}, mshr_entry.translation_level,
+                                                 champsim::asid_value(mshr_entry.asid));
 
     if constexpr (champsim::debug_print) {
       fmt::print("[{}] finish_packet address: {} v_address: {} data: {} translation_level: {} cycle: {} penalty: {}\n", NAME, mshr_entry.address,
@@ -246,7 +263,7 @@ void PageTableWalker::finish_packet(const response_type& packet)
   };
 
   auto finish_last_step = [this](auto mshr_entry) {
-    auto [ppage, penalty] = this->vmem->va_to_pa(mshr_entry.cpu, champsim::page_number{mshr_entry.v_address});
+    auto [ppage, penalty] = this->vmem->va_to_pa(mshr_entry.cpu, champsim::page_number{mshr_entry.v_address}, champsim::asid_value(mshr_entry.asid));
 
     if constexpr (champsim::debug_print) {
       fmt::print("[{}] complete_packet address: {} v_address: {} data: {} translation_level: {} clock: {} penalty: {}\n", NAME, mshr_entry.address,

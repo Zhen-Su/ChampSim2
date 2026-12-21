@@ -34,7 +34,7 @@
 #include "vmem.h"
 
 CACHE::CACHE(CACHE&& other)
-    : operable(other),
+    : operable(other), prefetch_asid(other.prefetch_asid),
 
       upper_levels(std::move(other.upper_levels)), lower_level(std::move(other.lower_level)), lower_translate(std::move(other.lower_translate)),
 
@@ -62,6 +62,7 @@ auto CACHE::operator=(CACHE&& other) -> CACHE&
   this->lower_translate = std::move(other.lower_translate);
 
   this->cpu = other.cpu;
+  this->prefetch_asid = other.prefetch_asid;
   this->NAME = std::move(other.NAME);
   this->NUM_SET = other.NUM_SET;
   this->NUM_WAY = other.NUM_WAY;
@@ -97,13 +98,15 @@ auto CACHE::operator=(CACHE&& other) -> CACHE&
 
 CACHE::tag_lookup_type::tag_lookup_type(const request_type& req, bool local_pref, bool skip)
     : address(req.address), v_address(req.v_address), data(req.data), ip(req.ip), instr_id(req.instr_id), pf_metadata(req.pf_metadata), cpu(req.cpu),
-      type(req.type), prefetch_from_this(local_pref), skip_fill(skip), is_translated(req.is_translated), instr_depend_on_me(req.instr_depend_on_me)
+      type(req.type), prefetch_from_this(local_pref), skip_fill(skip), is_translated(req.is_translated), trace_pa(req.trace_pa), trace_pa_valid(req.trace_pa_valid),
+      asid{req.asid[0], req.asid[1]}, instr_depend_on_me(req.instr_depend_on_me)
 {
 }
 
 CACHE::fill_type::fill_type(const tag_lookup_type& req, champsim::chrono::clock::time_point _time_enqueued)
     : address(req.address), v_address(req.v_address), ip(req.ip), instr_id(req.instr_id), cpu(req.cpu), type(req.type),
-      prefetch_from_this(req.prefetch_from_this), time_enqueued(_time_enqueued), instr_depend_on_me(req.instr_depend_on_me), to_return(req.to_return)
+      prefetch_from_this(req.prefetch_from_this), asid{req.asid[0], req.asid[1]}, time_enqueued(_time_enqueued), instr_depend_on_me(req.instr_depend_on_me),
+      to_return(req.to_return)
 {
 }
 
@@ -151,6 +154,9 @@ auto CACHE::fill_block(fill_type fill, uint32_t metadata) -> BLOCK
   to_fill.v_address = fill.v_address;
   to_fill.data = fill.data_promise->data;
   to_fill.pf_metadata = metadata;
+  to_fill.cpu = fill.cpu;
+  to_fill.asid[0] = fill.asid[0];
+  to_fill.asid[1] = fill.asid[1];
 
   return to_fill;
 }
@@ -159,6 +165,16 @@ auto CACHE::matches_address(champsim::address addr) const
 {
   return [match = addr.slice_upper(OFFSET_BITS), shamt = OFFSET_BITS](const auto& entry) {
     return entry.address.slice_upper(shamt) == match;
+  };
+}
+
+// Only a translation cache has a virtual memory backend. An ordinary cache
+// must still merge the same physical line across CPUs and address spaces.
+template <typename T>
+auto CACHE::matches_request(const T& req) const
+{
+  return [matches = matches_address(req.address), is_tlb = vmem != nullptr, &req](const auto& entry) {
+    return matches(entry) && (!is_tlb || champsim::same_address_space(entry, req));
   };
 }
 
@@ -172,6 +188,15 @@ champsim::address CACHE::module_address(const T& element) const
 bool CACHE::handle_fill(const fill_type& fill)
 {
   cpu = fill.cpu;
+  prefetch_asid = {fill.asid[0], fill.asid[1]};
+
+  // A remote invalidation may race an older miss. Let the original waiters
+  // finish, but never reinstall the invalidated line when its data arrives.
+  if (fill.invalidated) {
+    for (auto* ret : fill.to_return)
+      ret->emplace_back(fill.address, fill.v_address, fill.data_promise->data, fill.data_promise->pf_metadata, fill.instr_depend_on_me, fill.cpu, fill.asid);
+    return true;
+  }
 
   // find victim
   auto [set_begin, set_end] = get_set_span(fill.address);
@@ -239,7 +264,7 @@ bool CACHE::handle_fill(const fill_type& fill)
     sim_stats.total_miss_latency_cycles += (current_time - (fill.time_enqueued + clock_period)) / clock_period;
   sim_stats.fill.increment(std::pair{fill.type, fill.cpu});
 
-  response_type response{fill.address, fill.v_address, fill.data_promise->data, metadata_thru, fill.instr_depend_on_me};
+  response_type response{fill.address, fill.v_address, fill.data_promise->data, metadata_thru, fill.instr_depend_on_me, fill.cpu, fill.asid};
   for (auto* ret : fill.to_return) {
     ret->push_back(response);
   }
@@ -250,6 +275,7 @@ bool CACHE::handle_fill(const fill_type& fill)
 bool CACHE::try_hit(const tag_lookup_type& handle_pkt)
 {
   cpu = handle_pkt.cpu;
+  prefetch_asid = {handle_pkt.asid[0], handle_pkt.asid[1]};
 
   // A perfect cache hits on EVERY lookup, including the first access to a block
   // that was never filled -- the point is to measure headroom ("what if every
@@ -282,9 +308,9 @@ bool CACHE::try_hit(const tag_lookup_type& handle_pkt)
       // A TLB lookup's address is the virtual address. v_address is not: a
       // TLB's own prefetch leaves it empty, and the walker translates address
       // for the same reason.
-      data = champsim::address{vmem->va_to_pa(handle_pkt.cpu, champsim::page_number{handle_pkt.address}).first};
+      data = champsim::address{vmem->va_to_pa(handle_pkt.cpu, champsim::page_number{handle_pkt.address}, champsim::asid_value(handle_pkt.asid)).first};
     }
-    response_type response{handle_pkt.address, handle_pkt.v_address, data, handle_pkt.pf_metadata, handle_pkt.instr_depend_on_me};
+    response_type response{handle_pkt.address, handle_pkt.v_address, data, handle_pkt.pf_metadata, handle_pkt.instr_depend_on_me, handle_pkt.cpu, handle_pkt.asid};
     for (auto* ret : handle_pkt.to_return) {
       ret->push_back(response);
     }
@@ -294,7 +320,7 @@ bool CACHE::try_hit(const tag_lookup_type& handle_pkt)
 
   // access cache
   auto [set_begin, set_end] = get_set_span(handle_pkt.address);
-  auto way = std::find_if(set_begin, set_end, [matcher = matches_address(handle_pkt.address)](const auto& x) { return x.valid && matcher(x); });
+  auto way = std::find_if(set_begin, set_end, [matcher = matches_request(handle_pkt)](const auto& x) { return x.valid && matcher(x); });
   const auto hit = (way != set_end);
   const auto useful_prefetch = (hit && way->prefetch && !handle_pkt.prefetch_from_this);
 
@@ -317,7 +343,7 @@ bool CACHE::try_hit(const tag_lookup_type& handle_pkt)
   if (hit) {
     sim_stats.hits.increment(std::pair{handle_pkt.type, handle_pkt.cpu});
 
-    response_type response{handle_pkt.address, handle_pkt.v_address, way->data, metadata_thru, handle_pkt.instr_depend_on_me};
+    response_type response{handle_pkt.address, handle_pkt.v_address, way->data, metadata_thru, handle_pkt.instr_depend_on_me, handle_pkt.cpu, handle_pkt.asid};
     for (auto* ret : handle_pkt.to_return) {
       ret->push_back(response);
     }
@@ -372,17 +398,19 @@ bool CACHE::handle_miss(const tag_lookup_type& handle_pkt)
 
   auto mshr_pkt = mshr_and_forward_packet(handle_pkt);
 
-  // check mshr
-  auto fill_entry = std::find_if(std::begin(MSHR), std::end(MSHR), matches_address(handle_pkt.address));
-  bool mshr_full = (MSHR.size() == MSHR_SIZE);
+  auto find_fill = [matches = matches_request(handle_pkt)](auto& queue) -> fill_type* {
+    auto it = std::find_if(queue.begin(), queue.end(), matches);
+    return it == queue.end() ? nullptr : &*it;
+  };
+  auto* fill_entry = find_fill(MSHR);
+  if (fill_entry == nullptr)
+    fill_entry = find_fill(inflight_fills);
 
-  // check inflight fills
-  if (fill_entry == MSHR.end()) {
-    fill_entry = std::find_if(inflight_fills.begin(), inflight_fills.end(), matches_address(handle_pkt.address));
-  }
-
-  if (fill_entry != inflight_fills.end()) // miss or fill already inflight
-  {
+  if (fill_entry != nullptr) {
+    // An older, invalidated miss must drain before a new miss to this line
+    // can issue: the lower level may coalesce two outstanding requests.
+    if (fill_entry->invalidated)
+      return false;
     if (fill_entry->type == access_type::PREFETCH && handle_pkt.type != access_type::PREFETCH) {
       // Mark the prefetch as useful
       if (fill_entry->prefetch_from_this) {
@@ -395,7 +423,7 @@ bool CACHE::handle_miss(const tag_lookup_type& handle_pkt)
 
     *fill_entry = fill_type::merge(*fill_entry, to_allocate);
   } else {
-    if (mshr_full) { // not enough MSHR resource
+    if (MSHR.size() == MSHR_SIZE) { // not enough MSHR resource
       return false;  // TODO should we allow prefetches anyway if they will not be filled to this level?
     }
 
@@ -625,8 +653,14 @@ uint64_t CACHE::get_way(uint64_t address, uint64_t /*unused set index*/) const
 
 long CACHE::invalidate_entry(champsim::address inval_addr)
 {
+  auto matches = matches_address(inval_addr);
+  for (auto* queue : {&MSHR, &inflight_fills}) {
+    for (auto& pending : *queue)
+      if (matches(pending))
+        pending.invalidated = true;
+  }
   auto [begin, end] = get_set_span(inval_addr);
-  auto inv_way = std::find_if(begin, end, matches_address(inval_addr));
+  auto inv_way = std::find_if(begin, end, [matches](const auto& way) { return way.valid && matches(way); });
 
   if (inv_way != end) {
     inv_way->valid = false;
@@ -647,6 +681,8 @@ bool CACHE::prefetch_line(champsim::address pf_addr, bool fill_this_level, uint3
   pf_packet.type = access_type::PREFETCH;
   pf_packet.pf_metadata = prefetch_metadata;
   pf_packet.cpu = cpu;
+  pf_packet.asid[0] = prefetch_asid[0];
+  pf_packet.asid[1] = prefetch_asid[1];
   pf_packet.address = pf_addr;
   pf_packet.v_address = virtual_prefetch ? pf_addr : champsim::address{};
   pf_packet.is_translated = !virtual_prefetch;
@@ -672,7 +708,7 @@ bool CACHE::prefetch_line(uint64_t /*deprecated*/, uint64_t /*deprecated*/, uint
 void CACHE::finish_packet(const response_type& packet)
 {
   // check MSHR information
-  auto mshr_entry = std::find_if(std::begin(MSHR), std::end(MSHR), matches_address(packet.address));
+  auto mshr_entry = std::find_if(std::begin(MSHR), std::end(MSHR), matches_request(packet));
 
   // sanity check
   if (mshr_entry == MSHR.end()) {
@@ -695,13 +731,15 @@ void CACHE::finish_packet(const response_type& packet)
 
 void CACHE::finish_translation(const response_type& packet)
 {
-  auto matches_vpage = [page_num = champsim::page_number{packet.v_address}](const auto& entry) {
-    return (champsim::page_number{entry.v_address} == page_num) && !entry.is_translated;
+  auto matches_vpage = [page_num = champsim::page_number{packet.v_address}, &packet](const auto& entry) {
+    return !entry.is_translated && champsim::page_number{entry.v_address} == page_num && champsim::same_address_space(entry, packet);
   };
   auto mark_translated = [p_page = champsim::page_number{packet.data}, this](auto& entry) {
     [[maybe_unused]] auto old_address = entry.address;
-    entry.address = champsim::address{champsim::splice(p_page, champsim::page_offset{entry.v_address})}; // translated address
-    entry.is_translated = true;                                                                          // This entry is now translated
+    // The translator supplies timing and the fallback PPN. The *request*
+    // owns the precise guest PA, even when multiple lookups share a TLB miss.
+    entry.address = entry.trace_pa_valid ? entry.trace_pa : champsim::address{champsim::splice(p_page, champsim::page_offset{entry.v_address})};
+    entry.is_translated = true;
 
     if constexpr (champsim::debug_print) {
       fmt::print("[{}_TRANSLATE] finish_translation old: {} paddr: {} vaddr: {} type: {} cycle: {}\n", this->NAME, old_address, entry.address, entry.v_address,

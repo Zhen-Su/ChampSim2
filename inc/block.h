@@ -31,6 +31,10 @@ struct cache_block {
   champsim::address data{};
 
   uint32_t pf_metadata = 0;
+  // Only TLBs compare the lookup context. Data and instruction lines are
+  // physically tagged, so aliases and shared frames hit a common line.
+  uint32_t cpu = 0;
+  uint8_t asid[2] = {0xff, 0xff};
 };
 } // namespace champsim
 

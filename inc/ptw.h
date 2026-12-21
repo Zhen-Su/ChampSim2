@@ -22,6 +22,7 @@
 #include <limits>   // for numeric_limits
 #include <optional> // for optional
 #include <string>
+#include <tuple>
 
 #include "address.h"
 #include "bandwidth.h"
@@ -38,6 +39,8 @@ class PageTableWalker : public champsim::operable
     champsim::address vaddr;
     champsim::address ptw_addr;
     std::size_t level;
+    uint32_t cpu = 0;
+    uint16_t asid = 0xffff;
   };
 
   struct pscl_indexer {
@@ -45,7 +48,12 @@ class PageTableWalker : public champsim::operable
     auto operator()(const pscl_entry& entry) const { return entry.vaddr.slice_upper(shamt); }
   };
 
-  using pscl_type = champsim::lru_table<pscl_entry, pscl_indexer, pscl_indexer>;
+  struct pscl_tagger {
+    champsim::data::bits shamt;
+    auto operator()(const pscl_entry& entry) const { return std::tuple{entry.cpu, entry.asid, entry.vaddr.slice_upper(shamt)}; }
+  };
+
+  using pscl_type = champsim::lru_table<pscl_entry, pscl_indexer, pscl_tagger>;
   using channel_type = champsim::channel;
   using request_type = typename channel_type::request_type;
   using response_type = typename channel_type::response_type;
@@ -70,6 +78,7 @@ class PageTableWalker : public champsim::operable
   std::deque<mshr_type> MSHR;
   std::deque<mshr_type> finished;
   std::deque<mshr_type> completed;
+  std::vector<std::size_t> pscl_levels;
 
   std::vector<channel_type*> upper_levels;
   channel_type* lower_level;

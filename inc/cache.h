@@ -73,6 +73,8 @@ class CACHE : public champsim::operable
     bool skip_fill;
     bool is_translated;
     bool translate_issued = false;
+    champsim::address trace_pa{};
+    bool trace_pa_valid = false;
 
     uint8_t asid[2] = {std::numeric_limits<uint8_t>::max(), std::numeric_limits<uint8_t>::max()};
 
@@ -101,6 +103,7 @@ public:
 
     access_type type;
     bool prefetch_from_this;
+    bool invalidated = false;
 
     uint8_t asid[2] = {std::numeric_limits<uint8_t>::max(), std::numeric_limits<uint8_t>::max()};
 
@@ -144,11 +147,14 @@ private:
   champsim::address module_address(const T& element) const;
 
   auto matches_address(champsim::address address) const;
+  template <typename T>
+  auto matches_request(const T& req) const;
   std::pair<fill_type, request_type> mshr_and_forward_packet(const tag_lookup_type& handle_pkt);
 
   std::deque<tag_lookup_type> internal_PQ{};
   std::deque<tag_lookup_type> inflight_tag_check{};
   std::deque<tag_lookup_type> translation_stash{};
+  std::array<uint8_t, 2> prefetch_asid{0xff, 0xff};
 
 public:
   std::vector<channel_type*> upper_levels;

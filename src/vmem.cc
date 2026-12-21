@@ -28,6 +28,13 @@ using namespace champsim::data::data_literals;
 
 namespace
 {
+// Older trace readers supply {cpu, cpu}, while untagged requests and direct
+// VMEM callers use 0xffff. Both refer to the same per-CPU address space.
+uint16_t mapping_asid(uint32_t cpu, uint16_t asid)
+{
+  return cpu <= 255 && asid == (cpu << 8 | cpu) ? 0xffff : asid;
+}
+
 champsim::data::bytes validated_pte_page_size(champsim::data::bytes value)
 {
   if (value <= 1_kiB || value > champsim::data::bytes{PAGE_SIZE} || !champsim::is_power_of_2(value.count())) {
@@ -131,9 +138,9 @@ void VirtualMemory::ppage_pop()
 
 std::size_t VirtualMemory::available_ppages() const { return (ppage_free_list.size()); }
 
-std::pair<champsim::page_number, champsim::chrono::clock::duration> VirtualMemory::va_to_pa(uint32_t cpu_num, champsim::page_number vaddr)
+std::pair<champsim::page_number, champsim::chrono::clock::duration> VirtualMemory::va_to_pa(uint32_t cpu_num, champsim::page_number vaddr, uint16_t asid)
 {
-  auto [ppage, fault] = vpage_to_ppage_map.try_emplace({cpu_num, champsim::page_number{vaddr}}, ppage_front());
+  auto [ppage, fault] = vpage_to_ppage_map.try_emplace({cpu_num, mapping_asid(cpu_num, asid), vaddr}, ppage_front());
 
   // this vpage doesn't yet have a ppage mapping
   if (fault) {
@@ -149,11 +156,12 @@ std::pair<champsim::page_number, champsim::chrono::clock::duration> VirtualMemor
   return std::pair{ppage->second, penalty};
 }
 
-std::pair<champsim::address, champsim::chrono::clock::duration> VirtualMemory::get_pte_pa(uint32_t cpu_num, champsim::page_number vaddr, std::size_t level)
+std::pair<champsim::address, champsim::chrono::clock::duration> VirtualMemory::get_pte_pa(uint32_t cpu_num, champsim::page_number vaddr, std::size_t level,
+                                                                                     uint16_t asid)
 {
   champsim::dynamic_extent pte_table_entry_extent{champsim::address::bits, shamt(level + 1)};
-  auto [ppage, fault] =
-      page_table.try_emplace({cpu_num, level, champsim::address_slice{pte_table_entry_extent, vaddr}}, champsim::splice(active_pte_page, next_pte_page));
+  auto [ppage, fault] = page_table.try_emplace({cpu_num, mapping_asid(cpu_num, asid), level, champsim::address_slice{pte_table_entry_extent, vaddr}},
+                                             champsim::splice(active_pte_page, next_pte_page));
 
   // this PTE doesn't yet have a mapping
   if (fault) {

@@ -30,6 +30,14 @@
 
 namespace champsim
 {
+// The trace carries both ASID bytes, including the all-ones legacy sentinel.
+constexpr uint16_t asid_value(const uint8_t (&asid)[2]) { return static_cast<uint16_t>((asid[0] << 8) | asid[1]); }
+
+template <typename A, typename B>
+constexpr bool same_address_space(const A& lhs, const B& rhs)
+{
+  return lhs.cpu == rhs.cpu && asid_value(lhs.asid) == asid_value(rhs.asid);
+}
 
 struct cache_queue_stats {
   uint64_t RQ_ACCESS = 0;
@@ -62,6 +70,11 @@ class channel
     champsim::address ip{};
 
     std::vector<uint64_t> instr_depend_on_me{};
+
+    // A traced guest PA overrides only the final translation result. The
+    // original VA still makes a normal TLB request and pays its latency.
+    champsim::address trace_pa{};
+    bool trace_pa_valid = false;
   };
 
   struct response {
@@ -70,12 +83,19 @@ class channel
     champsim::address data{};
     uint32_t pf_metadata = 0;
     std::vector<uint64_t> instr_depend_on_me{};
+    uint32_t cpu = std::numeric_limits<uint32_t>::max();
+    uint8_t asid[2] = {0xff, 0xff};
 
     response(champsim::address addr, champsim::address v_addr, champsim::address data_, uint32_t pf_meta, std::vector<uint64_t> deps)
         : address(addr), v_address(v_addr), data(data_), pf_metadata(pf_meta), instr_depend_on_me(deps)
     {
     }
-    explicit response(request req) : response(req.address, req.v_address, req.data, req.pf_metadata, req.instr_depend_on_me) {}
+    response(champsim::address addr, champsim::address v_addr, champsim::address data_, uint32_t pf_meta, const std::vector<uint64_t>& deps, uint32_t cpu_,
+             const uint8_t (&asid_)[2])
+        : address(addr), v_address(v_addr), data(data_), pf_metadata(pf_meta), instr_depend_on_me(deps), cpu(cpu_), asid{asid_[0], asid_[1]}
+    {
+    }
+    explicit response(const request& req) : response(req.address, req.v_address, req.data, req.pf_metadata, req.instr_depend_on_me, req.cpu, req.asid) {}
   };
 
   template <typename R>
