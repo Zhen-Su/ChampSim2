@@ -137,6 +137,36 @@ end of a chunk has no successor to determine its direction, so the converter
 reports and omits that record. Check **Written instructions**, **Decode
 failures** and **Mem op overflows** before using a trace for experiments.
 
+### Updating older AArch64 traces
+
+Rebuild the converter and the simulator. Convert the original `.raw.zst`
+again to recover missing base-register writebacks. No new capture is
+needed. Use a separate filename to keep the old conversion for comparison.
+
+```bash
+make -C tracer/qemu converter
+tracer/qemu/converter/raw2champsim "$out/trace_vcpu0.raw.zst" "$out/arm64.champsim2.zst"
+python3 tracer/qemu/converter/tests/props.py "$out/arm64.champsim2.zst"
+bin/champsim --trace-version 2 -w 1000 -i 10000 -- "$out/arm64.champsim2.zst"
+```
+
+For example, `LDP X29, X30, [SP], #16` reads SP and writes X29, X30 and SP.
+The simulator now renames all three destinations. A later instruction that
+reads SP waits for the load to complete. The model still completes these
+writes together as one instruction. **Extended registers** counts instructions
+that needed additional slots.
+
+The two new bits in `reserved[1]` are independent.
+
+| Bit | Meaning |
+| --- | --- |
+| `0x04` | AArch64. Keep explicit SP writes through scheduling, including arithmetic and pre/post-indexed memory operations. |
+| `0x08` | Append up to three destinations in `reserved[3..5]` and two sources in `reserved[6..7]`. Zero denotes an unused slot. |
+
+Untagged records keep the previous stack-pointer folding behavior. Tracer
+ID 4 alone does not identify the guest ISA. Older simulators can read the
+record layout but ignore the new bits and dependencies.
+
 ### Format and limits
 
 - The converter accepts little-endian A64 instructions in CSTF v3
@@ -144,9 +174,12 @@ failures** and **Mem op overflows** before using a trace for experiments.
   An undecodable instruction keeps its PC and memory accesses, with
   integer type and no register dependencies.
 - Each v2 record occupies 512 bytes before compression. It carries an
-  explicit branch type and tracer ID 4. The format allows four sources
-  and two destinations for registers and memory. Extra operands can be lost.
+  explicit branch type and tracer ID 4. The converter supports up to six
+  distinct source and five destination registers. If a decoded register
+  list exceeds these limits, conversion stops and reports the PC.
   Scalar FP and vector register operations share the SIMD class.
+- Memory slots still hold up to four reads and two writes. The converter
+  counts and drops excess memory operands even when all register operands fit.
 - The plugin captures guest virtual addresses, available guest physical
   addresses and values up to 16 bytes. Invalid and MMIO physical addresses
   map to zero. Privilege is estimated from the PC, so bare-metal results

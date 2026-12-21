@@ -63,6 +63,12 @@ static const uint8_t STP_WB_dst[]   = { 6 };                    /* SP (writeback
 static const uint8_t LDR_WB_src[]   = { 65 };                   /* X1 */
 static const uint8_t LDR_WB_dst[]   = { 64, 65 };               /* X0, X1 (writeback) */
 
+static const uint8_t LDP_src[]      = { 66 };                   /* X2 */
+static const uint8_t LDP_WB_dst[]   = { 64, 65, 66 };           /* X0, X1, X2 (writeback) */
+static const uint8_t LDn_src[]      = { 68, 69 };               /* base X4, increment X5 */
+static const uint8_t LD4_WB_dst[]   = { 96, 97, 98, 99, 68 };   /* V0..V3, X4 */
+static const uint8_t ST4_src[]      = { 96, 97, 98, 99, 68, 69 };
+
 static const uint8_t FADD_src[]     = { 97, 98 };               /* V1, V2 (S view) */
 static const uint8_t FADD_dst[]     = { 96 };                  /* V0 (S view) */
 
@@ -131,6 +137,10 @@ static const golden_row_t GOLDEN[] = {
     NULL, 0, B_dst, 1 },
   { "ADD X0,X1,X2",             {0x20,0x00,0x02,0x8b}, 0, INSTR_TYPE_INT,
     ADD_src, 2, ADD_dst, 1 },
+  { "SUB SP,SP,#16",            {0xff,0x43,0x00,0xd1}, 0, INSTR_TYPE_INT,
+    (const uint8_t[]){6}, 1, (const uint8_t[]){6}, 1 },
+  { "ADD SP,SP,#16",            {0xff,0x43,0x00,0x91}, 0, INSTR_TYPE_INT,
+    (const uint8_t[]){6}, 1, (const uint8_t[]){6}, 1 },
   { "LDR X0,[X1,X2]",           {0x20,0x68,0x62,0xf8}, 0, INSTR_TYPE_INT,
     LDR_src, 2, LDR_dst, 1 },
   { "STP X0,X1,[SP,#16]",       {0xe0,0x07,0x01,0xa9}, 0, INSTR_TYPE_INT,
@@ -139,6 +149,34 @@ static const golden_row_t GOLDEN[] = {
     STP_WB_src, 3, STP_WB_dst, 1 },
   { "LDR X0,[X1],#8",           {0x20,0x84,0x40,0xf8}, 0, INSTR_TYPE_INT,
     LDR_WB_src, 1, LDR_WB_dst, 2 },
+  { "LDP X29,X30,[SP],#16",     {0xfd,0x7b,0xc1,0xa8}, 0, INSTR_TYPE_INT,
+    (const uint8_t[]){6}, 1, (const uint8_t[]){93, 94, 6}, 3 },
+  { "LDP X0,X1,[X2],#16",       {0x40,0x04,0xc1,0xa8}, 0, INSTR_TYPE_INT,
+    LDP_src, 1, LDP_WB_dst, 3 },
+  { "LDP X0,X1,[X2,#-16]!",     {0x40,0x04,0xff,0xa9}, 0, INSTR_TYPE_INT,
+    LDP_src, 1, LDP_WB_dst, 3 },
+  { "LDP X0,X1,[X2]",           {0x40,0x04,0x40,0xa9}, 0, INSTR_TYPE_INT,
+    LDP_src, 1, (const uint8_t[]){64, 65}, 2 },
+  { "LDP X0,XZR,[X2],#16",      {0x40,0x7c,0xc1,0xa8}, 0, INSTR_TYPE_INT,
+    LDP_src, 1, (const uint8_t[]){64, 66}, 2 },
+  { "LDP Q0,Q1,[X2],#32",       {0x40,0x04,0xc1,0xac}, 0, INSTR_TYPE_SIMD,
+    LDP_src, 1, (const uint8_t[]){96, 97, 66}, 3 },
+  { "LD1 {V0.16B-V3.16B},[X4],#64", {0x80,0x20,0xdf,0x4c}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){68}, 1, LD4_WB_dst, 5 },
+  { "LD2 {V0.16B-V1.16B},[X4],X5", {0x80,0x80,0xc5,0x4c}, 0, INSTR_TYPE_SIMD,
+    LDn_src, 2, (const uint8_t[]){96, 97, 68}, 3 },
+  { "LD3 {V0.16B-V2.16B},[X4],X5", {0x80,0x40,0xc5,0x4c}, 0, INSTR_TYPE_SIMD,
+    LDn_src, 2, (const uint8_t[]){96, 97, 98, 68}, 4 },
+  { "LD4 {V0.16B-V3.16B},[X4],X5", {0x80,0x00,0xc5,0x4c}, 0, INSTR_TYPE_SIMD,
+    LDn_src, 2, LD4_WB_dst, 5 },
+  { "LD4R {V0.16B-V3.16B},[X4],X5", {0x80,0xe0,0xe5,0x4d}, 0, INSTR_TYPE_SIMD,
+    LDn_src, 2, LD4_WB_dst, 5 },
+  { "LD4 {V0.B-V3.B}[0],[X4],X5", {0x80,0x20,0xe5,0x0d}, 0, INSTR_TYPE_SIMD,
+    ST4_src, 6, LD4_WB_dst, 5 },
+  { "ST1 {V0.16B-V3.16B},[X4],X5", {0x80,0x20,0x85,0x4c}, 0, INSTR_TYPE_SIMD,
+    ST4_src, 6, (const uint8_t[]){68}, 1 },
+  { "ST4 {V0.B-V3.B}[0],[X4],X5", {0x80,0x20,0xa5,0x0d}, 0, INSTR_TYPE_SIMD,
+    ST4_src, 6, (const uint8_t[]){68}, 1 },
   { "FADD S0,S1,S2",            {0x20,0x28,0x22,0x1e}, 0, INSTR_TYPE_SIMD,
     FADD_src, 2, FADD_dst, 1 },
   { "ADD V0.4S,V1.4S,V2.4S",    {0x20,0x84,0xa2,0x4e}, 0, INSTR_TYPE_SIMD,
@@ -194,6 +232,10 @@ int main(void)
     if (!d.ok) {
       printf("FAIL [%s]: decode_aarch64 returned ok=false (expected a "
              "successful decode)\n", g->name);
+      row_ok = 0;
+    }
+    if (d.reg_overflow) {
+      printf("FAIL [%s]: unexpected register overflow\n", g->name);
       row_ok = 0;
     }
     if (d.ok && d.is_branch != g->exp_is_branch) {

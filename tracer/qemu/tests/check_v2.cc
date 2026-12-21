@@ -17,9 +17,10 @@ int main()
   // A zero branch type is a direct jump. It must not trigger legacy inference.
   constexpr std::array<int, 5> types{2, 7, 7, 2, 0};
   constexpr std::array<int, 5> taken{0, 0, 0, 1, 1};
+  constexpr auto features = champsim::TRACE_FEATURE_EXPLICIT_BRANCH_TYPE | champsim::TRACE_FEATURE_FLAGS_REGISTER | champsim::TRACE_FEATURE_AARCH64;
   for (std::size_t i = 0; i < records.size(); ++i) {
     const auto& r = records[i];
-    if (!champsim::has_explicit_branch_type(r) || r.reserved[champsim::TRACE_RESERVED_BRANCH_TYPE] != types[i] ||
+    if (r.reserved[champsim::TRACE_RESERVED_FEATURES] != features || r.reserved[champsim::TRACE_RESERVED_BRANCH_TYPE] != types[i] ||
         r.reserved[champsim::TRACE_RESERVED_TRACER_ID] != 4 || r.is_branch != (types[i] != 7) || r.branch_taken != taken[i]) {
       std::cerr << "Unexpected branch fields at record " << i << '\n';
       return 1;

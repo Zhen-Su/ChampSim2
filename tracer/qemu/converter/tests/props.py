@@ -18,8 +18,11 @@ SIMD = 2
 BRANCH_TYPE = 120  # reserved[0]
 FEATURES = 121
 TRACER_ID = 122
+EXTRA_DST = slice(123, 126)
+EXTRA_SRC = slice(126, 128)
 EXPLICIT_BRANCH_TYPE = 0x01
 FLAGS_REGISTER = 0x02
+EXTENDED_REGISTERS = 0x08
 QEMU_RAW2CHAMPSIM = 4
 
 SP, PC, LR = 6, 26, 94
@@ -92,15 +95,22 @@ def check_record(rec, index):
     kind = branch_type(rec, index)
     dst = rec[10:12]
     src = rec[12:16]
+    if rec[FEATURES] & EXTENDED_REGISTERS:
+        dst += rec[EXTRA_DST]
+        src += rec[EXTRA_SRC]
     if not VALID_IDS.issuperset(src + dst):
         raise SystemExit(f"Record {index}: invalid AArch64 register in {list(src + dst)}")
+    for regs in (src, dst):
+        ids = list(filter(None, regs))
+        if len(set(ids)) != len(ids):
+            raise SystemExit(f"Record {index}: duplicate register in {ids}")
     if kind != Branch.NOT_BRANCH and PC not in dst:
         raise SystemExit(f"Record {index}: {kind.name} missing PC destination")
     if kind in (Branch.DIRECT_CALL, Branch.INDIRECT_CALL) and LR not in dst:
         raise SystemExit(f"Record {index}: call missing LR destination")
     # RET Xn names the return register. RETAA/RETAB also read SP.
     if kind == Branch.RETURN and not (64 <= src[0] <= 94 and not any(src[1:]) or
-                                      sorted(src) == [0, 0, SP, LR]):
+                                      sorted(filter(None, src)) == [SP, LR]):
         raise SystemExit(f"Record {index}: invalid return dependencies")
     if kind in (Branch.DIRECT_CALL, Branch.INDIRECT_CALL, Branch.RETURN) and SP in dst:
         raise SystemExit(f"Record {index}: unexpected SP write in {kind.name}")

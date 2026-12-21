@@ -68,8 +68,8 @@ static uint8_t map_arm64_register(unsigned reg)
 }
 
 /* ================================================================
- * Add-register helpers: skip id 0 (no register), dedupe, bound to the
- * ChampSim slot counts.
+ * Preserve operand order. Duplicates and the zero register do not use
+ * slots, even when the array is already full.
  * ================================================================ */
 
 static void add_src(decoded_regs_t *o, uint8_t id)
@@ -77,7 +77,8 @@ static void add_src(decoded_regs_t *o, uint8_t id)
   if (!id) return;
   for (uint8_t i = 0; i < o->n_src; i++)
     if (o->src_regs[i] == id) return;
-  if (o->n_src < NUM_INSTR_SOURCES) o->src_regs[o->n_src++] = id;
+  if (o->n_src < MAX_DECODED_SOURCES) o->src_regs[o->n_src++] = id;
+  else o->reg_overflow = true;
 }
 
 static void add_dst(decoded_regs_t *o, uint8_t id)
@@ -85,7 +86,41 @@ static void add_dst(decoded_regs_t *o, uint8_t id)
   if (!id) return;
   for (uint8_t i = 0; i < o->n_dst; i++)
     if (o->dst_regs[i] == id) return;
-  if (o->n_dst < NUM_INSTR_DESTINATIONS) o->dst_regs[o->n_dst++] = id;
+  if (o->n_dst < MAX_DECODED_DESTINATIONS) o->dst_regs[o->n_dst++] = id;
+  else o->reg_overflow = true;
+}
+
+/* Capstone 4 and 5 expand a NEON register list into separate operands but
+ * their access flags do not follow the expanded list. A lane load keeps
+ * the other lanes, so every vector in the list is also a source. */
+static void fix_neon_structure_access(cs_insn *insn)
+{
+  uint8_t access;
+  switch (insn->id) {
+    case ARM64_INS_LD1:  case ARM64_INS_LD2:  case ARM64_INS_LD3:  case ARM64_INS_LD4:
+    case ARM64_INS_LD1R: case ARM64_INS_LD2R: case ARM64_INS_LD3R: case ARM64_INS_LD4R:
+      access = CS_AC_WRITE;
+      break;
+    case ARM64_INS_ST1: case ARM64_INS_ST2: case ARM64_INS_ST3: case ARM64_INS_ST4:
+      access = CS_AC_READ;
+      break;
+    default:
+      return;
+  }
+
+  cs_arm64 *a = &insn->detail->arm64;
+  if (!a->op_count || a->operands[0].type != ARM64_OP_REG ||
+      a->operands[0].reg < ARM64_REG_V0 || a->operands[0].reg > ARM64_REG_V31)
+    return; /* NEON lists only, never SVE Z registers. */
+  unsigned count = 0;
+  while (count < a->op_count && a->operands[count].type == ARM64_OP_REG) {
+    if (a->operands[count].vector_index >= 0) access |= CS_AC_READ;
+    ++count;
+  }
+  /* A register after the memory operand is the post-index increment. */
+  for (unsigned i = 0; i < a->op_count; ++i)
+    if (a->operands[i].type == ARM64_OP_REG)
+      a->operands[i].access = i < count ? access : CS_AC_READ;
 }
 
 /* ================================================================
@@ -173,6 +208,7 @@ decoded_regs_t decode_aarch64(const uint8_t *bytes, uint8_t size)
   o.is_branch = classify_arm64_branch(insn);
 
   /* 1. explicit operands */
+  fix_neon_structure_access(insn);
   for (int i = 0; i < a->op_count; i++) {
     cs_arm64_op *op = &a->operands[i];
     if (op->type == ARM64_OP_REG) {
@@ -213,15 +249,7 @@ decoded_regs_t decode_aarch64(const uint8_t *bytes, uint8_t size)
     add_src(&o, a->op_count ? map_arm64_register(a->operands[0].reg) : 94);
   }
   if (is_bcond(insn)) add_src(&o, CS_REG_FLAGS);
-  if (o.is_branch) { /* PC(26) as dst, never evicted */
-    bool have_pc = false;
-    for (uint8_t i = 0; i < o.n_dst; i++)
-      if (o.dst_regs[i] == CS_REG_PC) have_pc = true;
-    if (!have_pc) {
-      if (o.n_dst >= NUM_INSTR_DESTINATIONS) o.n_dst = NUM_INSTR_DESTINATIONS - 1; /* free a slot */
-      o.dst_regs[o.n_dst++] = CS_REG_PC;
-    }
-  }
+  if (o.is_branch) add_dst(&o, CS_REG_PC);
 
   /* 4. instr_type: SIMD iff any mapped reg in [96,127] */
   o.instr_type = INSTR_TYPE_INT;

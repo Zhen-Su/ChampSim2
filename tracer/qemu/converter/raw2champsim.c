@@ -46,11 +46,10 @@
 /* ChampSim v2 format constants */
 #define MAX_MEM_VALUE_SIZE     64
 
-/* --- explicit branch-type contract -------------------------------------------
+/* --- v2 feature bits and register extensions --------------------------------
  * Mirrors champsim::TRACE_RESERVED_* / TRACE_FEATURE_* in ChampSim's
- * inc/trace_instruction.h. Three of the record's eight reserved bytes carry
- * meaning; the 512-byte layout is unchanged, so a consumer that predates the
- * contract simply sees them as the zeroes they used to be.
+ * inc/trace_instruction.h. The eight reserved bytes carry feature-gated
+ * metadata and register operands without moving the v2 memory fields.
  *
  * Presence is announced by the FEATURE BIT, never by reserved[0] being
  * non-zero: 0 is BRANCH_DIRECT_JUMP, a perfectly valid type, so a zeroed
@@ -59,9 +58,13 @@
 #define TRACE_RESERVED_BRANCH_TYPE 0
 #define TRACE_RESERVED_FEATURES    1
 #define TRACE_RESERVED_TRACER_ID   2
+#define TRACE_RESERVED_EXTRA_DESTINATIONS 3
+#define TRACE_RESERVED_EXTRA_SOURCES      6
 
 #define TRACE_FEATURE_EXPLICIT_BRANCH_TYPE 0x01
 #define TRACE_FEATURE_FLAGS_REGISTER       0x02
+#define TRACE_FEATURE_AARCH64              0x04
+#define TRACE_FEATURE_EXTENDED_REGISTERS   0x08
 
 /* Tracer identity. 2 and 3 are the champsim-infra pintools (v2 and v3); 4 is
  * this QEMU-raw converter, so a trace on disk names the tool that made it. */
@@ -118,6 +121,24 @@ _Static_assert(sizeof(input_instr_v2) == 512, "input_instr_v2 must be 512 bytes"
 _Static_assert(offsetof(input_instr_v2, destination_memory_pa) == 64, "unexpected PA offset");
 _Static_assert(offsetof(input_instr_v2, reserved) == 120, "unexpected branch metadata offset");
 _Static_assert(offsetof(input_instr_v2, source_memory_value) == 128, "unexpected values offset");
+_Static_assert(TRACE_RESERVED_EXTRA_DESTINATIONS + MAX_DECODED_DESTINATIONS - NUM_INSTR_DESTINATIONS <= TRACE_RESERVED_EXTRA_SOURCES,
+               "extra destination registers overlap extra sources");
+_Static_assert(TRACE_RESERVED_EXTRA_SOURCES + MAX_DECODED_SOURCES - NUM_INSTR_SOURCES <= sizeof(((input_instr_v2 *)0)->reserved),
+               "extra source registers exceed the v2 reserved area");
+
+/* Keep the original two destinations and four sources in their usual slots. */
+static void write_registers(input_instr_v2 *rec, const decoded_regs_t *d)
+{
+  const uint8_t base_dst = d->n_dst < NUM_INSTR_DESTINATIONS ? d->n_dst : NUM_INSTR_DESTINATIONS;
+  const uint8_t base_src = d->n_src < NUM_INSTR_SOURCES ? d->n_src : NUM_INSTR_SOURCES;
+  memcpy(rec->destination_registers, d->dst_regs, base_dst);
+  memcpy(rec->source_registers, d->src_regs, base_src);
+  if (d->n_dst > base_dst || d->n_src > base_src) {
+    rec->reserved[TRACE_RESERVED_FEATURES] |= TRACE_FEATURE_EXTENDED_REGISTERS;
+    memcpy(&rec->reserved[TRACE_RESERVED_EXTRA_DESTINATIONS], d->dst_regs + base_dst, d->n_dst - base_dst);
+    memcpy(&rec->reserved[TRACE_RESERVED_EXTRA_SOURCES], d->src_regs + base_src, d->n_src - base_src);
+  }
+}
 
 /* ================================================================
  * Buffered zstd reader (from trace_inspector)
@@ -384,6 +405,7 @@ typedef struct {
   uint64_t branch_insns;
   uint64_t mem_insns;
   uint64_t decode_failures;
+  uint64_t extended_registers;
   uint64_t mem_overflow;  /* memory operands beyond the per-direction slot limits */
   uint64_t type_int;
   uint64_t type_fp;
@@ -676,8 +698,16 @@ int main(int argc, char **argv)
 
     rec.ip        = ip;
     rec.privilege = priv;
+    rec.reserved[TRACE_RESERVED_FEATURES] =
+        TRACE_FEATURE_EXPLICIT_BRANCH_TYPE | TRACE_FEATURE_FLAGS_REGISTER | TRACE_FEATURE_AARCH64;
 
     decoded_regs_t d = decode_aarch64(insn_bytes, isz);
+    if (d.reg_overflow) {
+      fprintf(stderr, "ERROR: register operand overflow at insn #%" PRIu64 " (ip=0x%" PRIx64 ")\n",
+              stats.total_insns, ip);
+      exit_status = 1;
+      goto done;
+    }
     if (d.ok) {
       /* is_branch is a BOOLEAN in the ChampSim record. The decoders return a
          1-based type code (1..7) in the same field; the type now travels in
@@ -685,8 +715,9 @@ int main(int argc, char **argv)
          intends. See the reserved[] block below. */
       rec.is_branch  = d.is_branch ? 1 : 0;
       rec.instr_type = d.instr_type;
-      for (uint8_t k = 0; k < d.n_src; k++) rec.source_registers[k]      = d.src_regs[k];
-      for (uint8_t k = 0; k < d.n_dst; k++) rec.destination_registers[k] = d.dst_regs[k];
+      write_registers(&rec, &d);
+      if (rec.reserved[TRACE_RESERVED_FEATURES] & TRACE_FEATURE_EXTENDED_REGISTERS)
+        stats.extended_registers++;
       if (d.is_branch) stats.branch_insns++;
       switch (d.instr_type) { case INSTR_TYPE_FP: stats.type_fp++; break;
                               case INSTR_TYPE_SIMD: stats.type_simd++; break;
@@ -713,8 +744,6 @@ int main(int argc, char **argv)
      * branch", while ChampSim's branch_type enum is 0-based with 7 = NOT_BRANCH. */
     rec.reserved[TRACE_RESERVED_BRANCH_TYPE] =
         (d.ok && d.is_branch) ? (uint8_t)(d.is_branch - 1) : CS_BRANCH_NOT_BRANCH;
-    rec.reserved[TRACE_RESERVED_FEATURES] =
-        TRACE_FEATURE_EXPLICIT_BRANCH_TYPE | TRACE_FEATURE_FLAGS_REGISTER;
     rec.reserved[TRACE_RESERVED_TRACER_ID] = TRACER_ID_QEMU_RAW2CHAMPSIM;
 
     /* Map memory operations to source/destination slots */
@@ -878,6 +907,7 @@ done:
          stats.mem_insns,
          stats.total_insns ? 100.0 * stats.mem_insns / stats.total_insns : 0);
   printf("  Decode failures:      %" PRIu64 "\n", stats.decode_failures);
+  printf("  Extended registers:   %" PRIu64 "\n", stats.extended_registers);
   printf("  Mem op overflows:     %" PRIu64 "\n", stats.mem_overflow);
   printf("  Type INT:             %" PRIu64 "\n", stats.type_int);
   printf("  Type FP:              %" PRIu64 "\n", stats.type_fp);

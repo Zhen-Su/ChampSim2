@@ -35,6 +35,33 @@ class Conversion(unittest.TestCase):
             blob = subprocess.check_output(["zstd", "-dc", Path(tmp) / "v0.champsim2.zst"])
             subprocess.run([HERE / "check_v2"], input=blob, check=True)
 
+    def test_extended_registers(self):
+        # Base destinations, base sources, extra destinations, extra sources.
+        cases = [
+            (0xA8C17BFD, LOAD, [93, 94], [6], [6], []),            # LDP X29,X30,[SP],#16
+            (0xA8C10440, LOAD, [64, 65], [66], [66], []),          # LDP X0,X1,[X2],#16
+            (0x4CDF2080, LOAD, [96, 97], [68], [98, 99, 68], []),  # LD1 four vectors
+            (0x4C852080, STORE, [68], [96, 97, 98, 99], [], [68, 69]),  # ST1 with post-index
+            (0x0DE52080, LOAD, [96, 97], [96, 97, 98, 99], [98, 99, 68], [68, 69]),  # LD4 lane
+            (0xA9400440, LOAD, [64, 65], [66], [], []),            # LDP without writeback
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "in.raw", Path(tmp) / "out.zst"
+            src.write_bytes(HEADER + b"".join(insn(0x1000 + i * 4, op, mem)
+                                              for i, (op, mem, *_) in enumerate(cases)))
+            result = subprocess.run([CONVERT, src, dst], check=True, capture_output=True)
+            self.assertRegex(result.stdout, rb"Extended registers:\s+5\b")
+            data = subprocess.check_output(["zstd", "-dc", dst])
+            self.assertEqual(len(data), len(cases) * 512)
+            for i, (op, mem, dest, source, extra_dst, extra_src) in enumerate(cases):
+                with self.subTest(opcode=hex(op)):
+                    rec = data[i * 512:(i + 1) * 512]
+                    features = 0x0F if extra_dst or extra_src else 0x07
+                    self.assertEqual(rec[10:16], pack("2s4s", bytes(dest), bytes(source)))
+                    self.assertEqual(rec[120:128], pack("BBB3s2s", 7, features, 4, bytes(extra_dst), bytes(extra_src)))
+                    offset = 128 if mem == LOAD else 384
+                    self.assertEqual(rec[offset:offset + 8], pack("<Q", VALUE))
+
     def test_branch_at_cutoff(self):
         with tempfile.TemporaryDirectory() as tmp:
             src, dst = Path(tmp) / "in.raw", Path(tmp) / "out.zst"
