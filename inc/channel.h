@@ -75,6 +75,9 @@ class channel
     // original VA still makes a normal TLB request and pays its latency.
     champsim::address trace_pa{};
     bool trace_pa_valid = false;
+    // Private L2 should forward this L1D write to the shared LLC without
+    // allocating a stale private copy after a remote invalidation.
+    bool trace_write_through = false;
   };
 
   struct response {

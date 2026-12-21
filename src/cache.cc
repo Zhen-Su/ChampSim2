@@ -34,7 +34,7 @@
 #include "vmem.h"
 
 CACHE::CACHE(CACHE&& other)
-    : operable(other), prefetch_asid(other.prefetch_asid),
+    : operable(other), prefetch_asid(other.prefetch_asid), trace_peers(std::move(other.trace_peers)),
 
       upper_levels(std::move(other.upper_levels)), lower_level(std::move(other.lower_level)), lower_translate(std::move(other.lower_translate)),
 
@@ -63,6 +63,7 @@ auto CACHE::operator=(CACHE&& other) -> CACHE&
 
   this->cpu = other.cpu;
   this->prefetch_asid = other.prefetch_asid;
+  this->trace_peers = std::move(other.trace_peers);
   this->NAME = std::move(other.NAME);
   this->NUM_SET = other.NUM_SET;
   this->NUM_WAY = other.NUM_WAY;
@@ -99,7 +100,7 @@ auto CACHE::operator=(CACHE&& other) -> CACHE&
 CACHE::tag_lookup_type::tag_lookup_type(const request_type& req, bool local_pref, bool skip)
     : address(req.address), v_address(req.v_address), data(req.data), ip(req.ip), instr_id(req.instr_id), pf_metadata(req.pf_metadata), cpu(req.cpu),
       type(req.type), prefetch_from_this(local_pref), skip_fill(skip), is_translated(req.is_translated), trace_pa(req.trace_pa), trace_pa_valid(req.trace_pa_valid),
-      asid{req.asid[0], req.asid[1]}, instr_depend_on_me(req.instr_depend_on_me)
+      trace_write_through(req.trace_write_through), asid{req.asid[0], req.asid[1]}, instr_depend_on_me(req.instr_depend_on_me)
 {
 }
 
@@ -121,6 +122,8 @@ CACHE::fill_type CACHE::fill_type::merge(fill_type predecessor, fill_type succes
                  std::back_inserter(merged_return));
 
   fill_type retval{(successor.type == access_type::PREFETCH) ? predecessor : successor};
+  // A load merging after a store must not erase the pending write-through.
+  retval.publish_store = predecessor.publish_store || successor.publish_store;
 
   // set the time enqueued to the predecessor unless its a demand into prefetch, in which case we use the successor
   retval.time_enqueued =
@@ -149,7 +152,7 @@ auto CACHE::fill_block(fill_type fill, uint32_t metadata) -> BLOCK
   CACHE::BLOCK to_fill;
   to_fill.valid = true;
   to_fill.prefetch = fill.prefetch_from_this;
-  to_fill.dirty = (fill.type == access_type::WRITE);
+  to_fill.dirty = (fill.type == access_type::WRITE && !fill.publish_store);
   to_fill.address = fill.address;
   to_fill.v_address = fill.v_address;
   to_fill.data = fill.data_promise->data;
@@ -185,6 +188,64 @@ champsim::address CACHE::module_address(const T& element) const
   return champsim::address{address.slice_upper(match_offset_bits ? champsim::data::bits{} : OFFSET_BITS)};
 }
 
+namespace
+{
+auto trace_write_packet(champsim::address address, uint32_t cpu, bool through_l2)
+{
+  champsim::channel::request_type packet;
+  packet.cpu = cpu;
+  packet.address = packet.trace_pa = address;
+  packet.trace_pa_valid = true;
+  packet.trace_write_through = through_l2;
+  packet.type = access_type::WRITE;
+  packet.response_requested = false;
+  return packet;
+}
+} // namespace
+
+void CACHE::add_trace_peer(CACHE& l1d, CACHE& l2)
+{
+  trace_peers.push_back(&l1d);
+  trace_peers.push_back(&l2);
+}
+
+auto CACHE::resident_line(champsim::address address) -> BLOCK*
+{
+  auto [begin, end] = get_set_span(address);
+  auto way = std::find_if(begin, end, [matches = matches_address(address)](const auto& line) { return line.valid && matches(line); });
+  return way == end ? nullptr : &*way;
+}
+
+bool CACHE::is_shared_store(const tag_lookup_type& packet) const
+{
+  return !trace_peers.empty() && packet.trace_pa_valid && packet.type == access_type::WRITE;
+}
+
+bool CACHE::publish_trace_store(champsim::address address, uint32_t writer)
+{
+  // Traced shared writes keep private copies clean. A dirty line can still
+  // predate a tagged access (e.g. an untagged write). Drain it first, and
+  // remember a successful handoff if another write queue forces a retry.
+  for (auto* peer : trace_peers) {
+    if (auto* line = peer->resident_line(address); line != nullptr && line->dirty) {
+      auto wb = trace_write_packet(line->address, line->cpu, !peer->trace_peers.empty());
+      wb.data = line->data;
+      wb.pf_metadata = line->pf_metadata;
+      if (!peer->lower_level->add_wq(wb))
+        return false;
+      line->dirty = false;
+    }
+  }
+
+  // Serialization point for the approximation: invalidate only after the
+  // writer's L2 queue accepts the store. LLC traffic uses the normal channels.
+  if (!lower_level->add_wq(trace_write_packet(address, writer, true)))
+    return false;
+  for (auto* peer : trace_peers)
+    peer->invalidate_entry(address);
+  return true;
+}
+
 bool CACHE::handle_fill(const fill_type& fill)
 {
   cpu = fill.cpu;
@@ -193,6 +254,13 @@ bool CACHE::handle_fill(const fill_type& fill)
   // A remote invalidation may race an older miss. Let the original waiters
   // finish, but never reinstall the invalidated line when its data arrives.
   if (fill.invalidated) {
+    // A racing store still has to reach the LLC, even if its private line
+    // was invalidated before the read-for-ownership response arrived.
+    if (fill.publish_store && !publish_trace_store(fill.address, fill.cpu))
+      return false;
+    if (!fill.publish_store && fill.type == access_type::WRITE &&
+        !lower_level->add_wq(trace_write_packet(fill.address, fill.cpu, !trace_peers.empty())))
+      return false;
     for (auto* ret : fill.to_return)
       ret->emplace_back(fill.address, fill.v_address, fill.data_promise->data, fill.data_promise->pf_metadata, fill.instr_depend_on_me, fill.cpu, fill.asid);
     return true;
@@ -236,7 +304,11 @@ bool CACHE::handle_fill(const fill_type& fill)
     if (!success) {
       return false;
     }
+    way->dirty = false; // A pending write-through below can stall this fill.
   }
+
+  if (fill.publish_store && !publish_trace_store(fill.address, fill.cpu))
+    return false;
 
   champsim::address evicting_address{};
   if (way != set_end && way->valid) {
@@ -277,6 +349,19 @@ bool CACHE::try_hit(const tag_lookup_type& handle_pkt)
   cpu = handle_pkt.cpu;
   prefetch_asid = {handle_pkt.asid[0], handle_pkt.asid[1]};
 
+  if (handle_pkt.trace_write_through) {
+    // Charge L2 tag bandwidth and latency but do not allocate on a miss.
+    // In particular, an older queued write must not undo an invalidation.
+    auto packet = trace_write_packet(handle_pkt.address, handle_pkt.cpu, false);
+    packet.data = handle_pkt.data;
+    packet.pf_metadata = handle_pkt.pf_metadata;
+    if (!lower_level->add_wq(packet))
+      return false;
+    auto& counts = (perfect || resident_line(handle_pkt.address) != nullptr) ? sim_stats.hits : sim_stats.misses;
+    counts.increment(std::pair{handle_pkt.type, handle_pkt.cpu});
+    return true;
+  }
+
   // A perfect cache hits on EVERY lookup, including the first access to a block
   // that was never filled -- the point is to measure headroom ("what if every
   // request hit here?"), so there is no such thing as a compulsory miss. The tag
@@ -301,6 +386,8 @@ bool CACHE::try_hit(const tag_lookup_type& handle_pkt)
   // perfect data cache still exercises the TLBs and the page table walker. To
   // model perfect translation as well, set perfect on the TLBs.
   if (perfect) {
+    if (is_shared_store(handle_pkt) && !publish_trace_store(handle_pkt.address, handle_pkt.cpu))
+      return false;
     sim_stats.hits.increment(std::pair{handle_pkt.type, handle_pkt.cpu});
 
     auto data = handle_pkt.data;
@@ -322,6 +409,8 @@ bool CACHE::try_hit(const tag_lookup_type& handle_pkt)
   auto [set_begin, set_end] = get_set_span(handle_pkt.address);
   auto way = std::find_if(set_begin, set_end, [matcher = matches_request(handle_pkt)](const auto& x) { return x.valid && matcher(x); });
   const auto hit = (way != set_end);
+  if (hit && is_shared_store(handle_pkt) && !publish_trace_store(handle_pkt.address, handle_pkt.cpu))
+    return false;
   const auto useful_prefetch = (hit && way->prefetch && !handle_pkt.prefetch_from_this);
 
   if constexpr (champsim::debug_print) {
@@ -348,7 +437,8 @@ bool CACHE::try_hit(const tag_lookup_type& handle_pkt)
       ret->push_back(response);
     }
 
-    way->dirty |= (handle_pkt.type == access_type::WRITE);
+    if (handle_pkt.type == access_type::WRITE)
+      way->dirty = !is_shared_store(handle_pkt);
 
     // update prefetch stats and reset prefetch bit
     if (useful_prefetch) {
@@ -363,6 +453,7 @@ bool CACHE::try_hit(const tag_lookup_type& handle_pkt)
 auto CACHE::mshr_and_forward_packet(const tag_lookup_type& handle_pkt) -> std::pair<fill_type, request_type>
 {
   fill_type to_allocate{handle_pkt, current_time};
+  to_allocate.publish_store = is_shared_store(handle_pkt);
 
   request_type fwd_pkt;
 
@@ -392,11 +483,10 @@ bool CACHE::handle_miss(const tag_lookup_type& handle_pkt)
                current_time.time_since_epoch() / clock_period);
   }
 
-  fill_type to_allocate{handle_pkt, current_time};
-
   cpu = handle_pkt.cpu;
 
   auto mshr_pkt = mshr_and_forward_packet(handle_pkt);
+  const auto& to_allocate = mshr_pkt.first;
 
   auto find_fill = [matches = matches_request(handle_pkt)](auto& queue) -> fill_type* {
     auto it = std::find_if(queue.begin(), queue.end(), matches);
@@ -586,6 +676,9 @@ long CACHE::operate()
 
   // Perform tag checks
   auto do_handle_miss = [this](const auto& pkt) {
+    // A blocked write-through is retried as a hit, never converted to a miss.
+    if (pkt.trace_write_through || (is_shared_store(pkt) && (perfect || resident_line(pkt.address) != nullptr)))
+      return false;
     if (pkt.type == access_type::WRITE && !this->match_offset_bits) {
       return this->handle_write(pkt); // Treat writes (that is, writebacks) like fills
     }

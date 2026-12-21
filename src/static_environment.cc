@@ -426,6 +426,10 @@ champsim::static_environment::static_environment(const runtime_config& cfg)
     const auto key = core_key(cpu);
     auto& l1i = caches.at(1 + (cpu * 6) + 3);
     auto& l1d = caches.at(1 + (cpu * 6) + 2);
+    for (std::size_t peer = 0; peer < defs::num_cpus; ++peer) {
+      if (peer != cpu)
+        l1d.add_trace_peer(caches.at(1 + (peer * 6) + 2), caches.at(1 + (peer * 6) + 4));
+    }
     cores.emplace_back(champsim::core_builder{champsim::defaults::default_core}
                            .index(static_cast<uint32_t>(cpu))
                            .l1i(&l1i)

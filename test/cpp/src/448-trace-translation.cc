@@ -152,7 +152,9 @@ TEST_CASE("A page walk and its cached prefixes stay within the originating addre
   }
   const champsim::page_number page{champsim::address{va}};
   CHECK(vmem.va_to_pa(0, page, 0x1234).first != vmem.va_to_pa(0, page, 0x1235).first);
-  CHECK(vmem.va_to_pa(1, page).first == vmem.va_to_pa(1, page, 0x0101).first);
+  CHECK(vmem.va_to_pa(1, page).first == vmem.va_to_pa(1, page, 0xffff).first);
+  CHECK(vmem.va_to_pa(0, page, 0).first != vmem.va_to_pa(0, page, 0xffff).first);
+  CHECK(vmem.get_pte_pa(0, page, 4, 0).first != vmem.get_pte_pa(0, page, 4, 0xffff).first);
 }
 
 TEST_CASE("A remote invalidation cannot be undone by an outstanding miss or pending fill", "[trace-pa]")

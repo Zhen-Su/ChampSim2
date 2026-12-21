@@ -75,6 +75,7 @@ class CACHE : public champsim::operable
     bool translate_issued = false;
     champsim::address trace_pa{};
     bool trace_pa_valid = false;
+    bool trace_write_through = false;
 
     uint8_t asid[2] = {std::numeric_limits<uint8_t>::max(), std::numeric_limits<uint8_t>::max()};
 
@@ -104,6 +105,7 @@ public:
     access_type type;
     bool prefetch_from_this;
     bool invalidated = false;
+    bool publish_store = false;
 
     uint8_t asid[2] = {std::numeric_limits<uint8_t>::max(), std::numeric_limits<uint8_t>::max()};
 
@@ -155,6 +157,10 @@ private:
   std::deque<tag_lookup_type> inflight_tag_check{};
   std::deque<tag_lookup_type> translation_stash{};
   std::array<uint8_t, 2> prefetch_asid{0xff, 0xff};
+  std::vector<CACHE*> trace_peers;
+  BLOCK* resident_line(champsim::address address);
+  bool is_shared_store(const tag_lookup_type& packet) const;
+  bool publish_trace_store(champsim::address address, uint32_t writer);
 
 public:
   std::vector<channel_type*> upper_levels;
@@ -222,6 +228,8 @@ public:
   [[deprecated("This function should not be used to access the blocks directly.")]] [[nodiscard]] uint64_t get_way(uint64_t address, uint64_t set) const;
 
   long invalidate_entry(champsim::address inval_addr);
+  // Connect the other cores' private data caches once, after construction.
+  void add_trace_peer(CACHE& l1d, CACHE& l2);
   bool prefetch_line(champsim::address pf_addr, bool fill_this_level, uint32_t prefetch_metadata);
 
   [[deprecated]] bool prefetch_line(uint64_t pf_addr, bool fill_this_level, uint32_t prefetch_metadata);
