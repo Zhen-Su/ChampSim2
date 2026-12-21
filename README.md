@@ -13,6 +13,7 @@ ChampSim2 用程序执行时记录的指令流（trace）模拟处理器微架�
 | 采集自己的 ARM64 程序 | [QEMU 采集与转换](#capture) |
 | 对比鲲鹏真机和模拟器 | [硬件校准与独立负载验证](#kunpeng) |
 | 比较本地、同插槽和跨插槽访存 | [NUMA 页放置、节点带宽与鲲鹏测量](docs/numa.md) |
+| 研究多核共享写、核间传输和伪共享 | [缓存一致性时序与鲲鹏测量](docs/coherence.md) |
 | 修改 CPU、缓存或预测器 | [架构图和代码入口](#architecture) · [选择配置方式](#configuration) |
 
 <a id="quickstart"></a>
@@ -177,6 +178,8 @@ flowchart TD
         ST -.-> PTW["页表遍历器 PTW"]
         PTW -->|读取页表项| C
     end
+    C <--> DIR["可选共享目录，仲裁写权限、失效确认和核间传输"]
+    DIR <--> PEER["其他核心的 L1D 和 L2"]
     L2 --> LLC["共享末级缓存 LLC"]
     LLC -->|默认| MEM["单个内存后端，legacy 或 Ramulator 2"]
     LLC -->|启用 NUMA 时| NUMA["按物理页路由，计算链路延迟与排队"]
@@ -188,7 +191,9 @@ flowchart TD
 
 **地址翻译如何参与计时？** 即使 trace 中有物理地址，模拟器仍计算 TLB 和页表遍历时序。有效的客体物理地址用于缓存访问，缺失时使用模拟映射。多核共享数据实验应使用同一次客体运行采集的各核 trace，避免让无关程序中的相同物理地址被误判为共享数据。
 
-**ARM64 能模拟到什么程度？** 目前支持常见 A64 指令的执行时序、访存排序和部分 SVE、SVE2、SME 寄存器依赖。多核模型可模拟共享物理行和部分失效行为。完整的 ARM 弱内存一致性、动态 TLB 失效和混合大页仍有[建模限制](docs/arm64.md)。
+**ARM64 能模拟到什么程度？** 目前支持常见 A64 指令的执行时序、访存排序和部分 SVE、SVE2、SME 寄存器依赖。多核回放可使用同一虚拟机的物理地址追踪共享行。完整的 ARM 弱内存一致性、动态 TLB 失效和混合大页仍有[建模限制](docs/arm64.md)。
+
+**两个核心反复写同一行会等多久？** 双核构建中，在四节点 NUMA 配置后加 `--config configs/kunpeng-coherence.toml --set numa.cpu_to_node=0,2`，再把核心放到 `0,0` 做对照。查看 `phase.simulation.roi.coherence` 的所有权转移、失效确认和跨节点字节数。默认关闭这部分时序。详见[双核示例和统计口径](docs/coherence.md)。
 
 **如何对比本地和远端内存？** 在 `--config configs/kunpeng.toml` 后加 `--config configs/kunpeng-numa.toml --set numa.memory_policy=fixed --set numa.fixed_node=2`，再把目标节点改成 0 做对照。单核默认在节点 0。两个实验都保留四个独立内存控制器，只有请求离开共享 LLC 才进入 NUMA 模型。详见[实测数据和适用范围](docs/numa.md)。
 

@@ -8,7 +8,8 @@ ordering of overlapping accesses can differ from the original guest run.
 The static environment connects each L1D to the other cores' L1D and L2
 caches when the binary contains multiple cores. A single-core binary keeps
 the usual private write-back policy. Only stores carrying a valid, enabled
-trace physical address activate the cross-core path.
+trace physical address publish writes across cores. The optional
+[directory timing model](coherence.md) also handles tagged reads.
 
 ## Translation and sharing
 
@@ -65,7 +66,7 @@ MMIO and disabled or absent trace PAs do not use the guest RAM partition.
 Partitioning prevents numeric collisions with synthetic frames. It cannot
 recover a missing guest mapping or infer sharing for an untraced access.
 
-## Store timing
+## Default store timing
 
 1. A tagged L1D store hit publishes at the tag check. A store miss first
    obtains the line through the usual read-for-ownership path and publishes
@@ -83,7 +84,7 @@ recover a missing guest mapping or infer sharing for an untraced access.
    eviction behavior. A subsequent read by another core can miss both
    private caches and hit in the LLC.
 
-This is a timing approximation for studying cache traffic. Invalidation
+By default, this is a timing approximation for studying cache traffic. Invalidation
 has no separate message latency or acknowledgement, and the issuing core
 does not wait for an LLC acknowledgement. The model omits MESI ownership
 states, interconnect contention beyond existing queues, instruction-cache
@@ -93,5 +94,11 @@ controls issue stalls and reservations for recorded atomic operations.
 Replay does not use returned data to reconstruct program values. Avoid using it to validate synchronization
 correctness or infer a particular processor's coherence latency.
 
-The C++ test tags `[trace-pa]`, `[synthetic-base]` and `[trace-sharing]` cover translation,
+With `coherence.enabled=true`, the directory tracks private residency and
+serializes tagged accesses to a line through the accepted hit or fill.
+A remote writer can supply the line directly to L1D. Invalidation and
+acknowledgement costs precede publication. The same LLC write path still
+applies. See [configuration, calibration and limitations](coherence.md).
+
+The C++ test tags `[trace-pa]`, `[synthetic-base]`, `[trace-sharing]` and `[coherence]` cover translation,
 cross-core aliasing, invalidation races, write-queue stalls and LLC eviction.

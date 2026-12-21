@@ -149,8 +149,10 @@ bin/champsim --config configs/arm64.toml --set ooo_cpu.cpu1.aarch64.enabled=true
 
 Repeat custom timing overrides for `cpu1`. Rebuild without overrides to
 restore the single-core `bin/champsim` alias. The [shared-cache model](arm64-trace-sharing.md)
-invalidates peer private lines and forwards writes toward the LLC. It
-omits full MESI transitions. The trace fixes exclusive store outcomes,
+invalidates peer private lines and forwards writes toward the LLC.
+[Optional directory timing](coherence.md) adds ownership, invalidation
+acknowledgements and direct cache-to-cache transfers. Full MESI transitions
+are outside its scope. The trace fixes exclusive store outcomes,
 spin-loop lengths and control flow. The [two-vCPU test](../tracer/qemu/converter/tests/atomics/README.md)
 checks captured counter values before replay.
 

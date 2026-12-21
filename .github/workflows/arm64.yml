@@ -58,6 +58,7 @@ jobs:
           python3 -m unittest discover -s tools/autochamp
           python3 -m unittest discover -s tools/arm64-experiments
           python3 -m unittest discover -s tools/numa
+          python3 -m unittest discover -s tools/coherence
           aarch64-linux-gnu-gcc -std=c11 -O3 -Wall -Wextra -Werror -march=armv8-a -static \
             -no-pie tools/arm64-experiments/workload.c -o /tmp/query
           make -C tools/arm64-calibration CROSS_COMPILE=aarch64-linux-gnu- calibrate test
@@ -105,3 +106,8 @@ jobs:
           chown nobody "$work"
           cd "$work"
           runuser -u nobody -- ./tests --order rand --reporter compact
+
+      - name: Check two-core AArch64 sharing and cache-line alignment
+        run: |
+          make -j3 CPPFLAGS=-DCHAMPSIM_CORE_COUNT=2
+          CHAMPSIM_DUAL_BINARY=bin/champsim python3 -m unittest discover -s test/python -p test_coherence_cli.py

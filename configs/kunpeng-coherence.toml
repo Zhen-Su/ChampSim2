@@ -1,0 +1,7 @@
+# Optional overlay after configs/kunpeng-numa.toml. See docs/coherence.md.
+# Median half RTT (ns), including same-node handoffs on different cores.
+[coherence]
+enabled = true
+handoff_ns = "52,198,375,390;198,52,425,475;375,425,49,198;390,475,198,50"
+# The probe does not measure saturated bandwidth. Use a separate sweep.
+bandwidth_mbps = 0
