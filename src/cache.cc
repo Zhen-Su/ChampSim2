@@ -34,7 +34,8 @@
 #include "vmem.h"
 
 CACHE::CACHE(CACHE&& other)
-    : operable(other), prefetch_asid(other.prefetch_asid), trace_peers(std::move(other.trace_peers)),
+    : operable(other), prefetch_asid(other.prefetch_asid), trace_peers(std::move(other.trace_peers)), directory(other.directory),
+      directory_cpu(other.directory_cpu), directory_level(other.directory_level),
 
       upper_levels(std::move(other.upper_levels)), lower_level(std::move(other.lower_level)), lower_translate(std::move(other.lower_translate)),
 
@@ -64,6 +65,9 @@ auto CACHE::operator=(CACHE&& other) -> CACHE&
   this->cpu = other.cpu;
   this->prefetch_asid = other.prefetch_asid;
   this->trace_peers = std::move(other.trace_peers);
+  this->directory = other.directory;
+  this->directory_cpu = other.directory_cpu;
+  this->directory_level = other.directory_level;
   this->NAME = std::move(other.NAME);
   this->NUM_SET = other.NUM_SET;
   this->NUM_WAY = other.NUM_WAY;
@@ -100,15 +104,17 @@ auto CACHE::operator=(CACHE&& other) -> CACHE&
 
 CACHE::tag_lookup_type::tag_lookup_type(const request_type& req, bool local_pref, bool skip)
     : address(req.address), v_address(req.v_address), data(req.data), ip(req.ip), instr_id(req.instr_id), pf_metadata(req.pf_metadata), cpu(req.cpu),
-      type(req.type), prefetch_from_this(local_pref), skip_fill(skip), is_translated(req.is_translated), trace_pa(req.trace_pa), trace_pa_valid(req.trace_pa_valid),
-      trace_write_through(req.trace_write_through), asid{req.asid[0], req.asid[1]}, instr_depend_on_me(req.instr_depend_on_me)
+      type(req.type), prefetch_from_this(local_pref), skip_fill(skip), is_translated(req.is_translated), trace_pa(req.trace_pa),
+      trace_pa_valid(req.trace_pa_valid), trace_write_through(req.trace_write_through), trace_width(req.trace_width), asid{req.asid[0], req.asid[1]},
+      instr_depend_on_me(req.instr_depend_on_me)
 {
 }
 
 CACHE::fill_type::fill_type(const tag_lookup_type& req, champsim::chrono::clock::time_point _time_enqueued)
     : address(req.address), v_address(req.v_address), ip(req.ip), instr_id(req.instr_id), cpu(req.cpu), type(req.type),
-      prefetch_from_this(req.prefetch_from_this), trace_pa_valid(req.trace_pa_valid), pending_write(req.type == access_type::WRITE),
-      write_cpu(req.cpu), asid{req.asid[0], req.asid[1]}, time_enqueued(_time_enqueued), instr_depend_on_me(req.instr_depend_on_me), to_return(req.to_return)
+      prefetch_from_this(req.prefetch_from_this), coherence_pending(req.coherence.granted), trace_pa_valid(req.trace_pa_valid),
+      pending_write(req.type == access_type::WRITE), write_cpu(req.cpu), asid{req.asid[0], req.asid[1]}, time_enqueued(_time_enqueued),
+      instr_depend_on_me(req.instr_depend_on_me), to_return(req.to_return)
 {
 }
 
@@ -125,6 +131,7 @@ CACHE::fill_type CACHE::fill_type::merge(fill_type predecessor, fill_type succes
   fill_type retval{(successor.type == access_type::PREFETCH) ? predecessor : successor};
   // A load merging after a store must not erase the pending write-through.
   retval.publish_store = predecessor.publish_store || successor.publish_store;
+  retval.coherence_pending = predecessor.coherence_pending || successor.coherence_pending;
   retval.pending_write = predecessor.pending_write || successor.pending_write;
   retval.write_cpu = successor.pending_write ? successor.write_cpu : predecessor.write_cpu;
 
@@ -210,6 +217,13 @@ void CACHE::add_trace_peer(CACHE& l1d, CACHE& l2)
 {
   trace_peers.push_back(&l1d);
   trace_peers.push_back(&l2);
+}
+
+void CACHE::connect_coherence(champsim::coherence_directory& shared, std::size_t core, champsim::coherence_level level)
+{
+  directory = &shared;
+  directory_cpu = core;
+  directory_level = level;
 }
 
 auto CACHE::resident_line(champsim::address address) -> BLOCK*
@@ -332,6 +346,11 @@ bool CACHE::handle_fill(const fill_type& fill)
       ++sim_stats.pf_fill;
     }
 
+    if (directory) {
+      if (way->valid)
+        directory->evict(way->address, directory_cpu, directory_level);
+      directory->install(fill.address, directory_cpu, directory_level);
+    }
     *way = fill_block(fill, metadata_thru);
     if (track_writeback_cpu && way->dirty)
       way->cpu = fill.write_cpu;
@@ -526,6 +545,13 @@ bool CACHE::handle_miss(const tag_lookup_type& handle_pkt)
     sim_stats.miss_merge.increment(std::pair{to_allocate.type, to_allocate.cpu});
 
     *fill_entry = fill_type::merge(*fill_entry, to_allocate);
+  } else if (handle_pkt.coherence.transfer) {
+    // The remote cache has already supplied this line. Pay normal fill
+    // bandwidth/latency without a second request to L2, LLC or memory.
+    auto& fill = mshr_pkt.first;
+    fill.data_promise = champsim::waitable{fill_type::returned_value{handle_pkt.data, handle_pkt.pf_metadata},
+                                           current_time + (warmup ? champsim::chrono::clock::duration{} : FILL_LATENCY)};
+    inflight_fills.push_back(std::move(fill));
   } else if (handle_pkt.type == access_type::WRITE && !match_offset_bits) {
     // A writeback allocates directly only if there is no pending access to
     // this line. Parallel read and write fills could install duplicate ways.
@@ -623,7 +649,13 @@ long CACHE::operate()
   if (!inflight_fills.empty() && fill_bw.amount_remaining() > 0) {
     auto [fill_begin, fill_end] = champsim::get_span_p(std::cbegin(inflight_fills), std::cend(inflight_fills), fill_bw,
                                                        [time = current_time](const auto& x) { return x.data_promise.is_ready_at(time); });
-    auto complete_end = std::find_if_not(fill_begin, fill_end, [this](const auto& x) { return this->handle_fill(x); });
+    auto complete_end = std::find_if_not(fill_begin, fill_end, [this](const auto& x) {
+      if (!this->handle_fill(x))
+        return false;
+      if (x.coherence_pending)
+        directory->complete(x.address);
+      return true;
+    });
     fill_bw.consume(std::distance(fill_begin, complete_end));
     inflight_fills.erase(fill_begin, complete_end);
   }
@@ -702,10 +734,34 @@ long CACHE::operate()
   champsim::bandwidth tag_check_bw{MAX_TAG};
   CHAMPSIM_ASSERT(tag_check_bw.amount_remaining() >= 0);
   if (!inflight_tag_check.empty() && tag_check_bw.amount_remaining() > 0) {
-    auto [tag_check_ready_begin, tag_check_ready_end] =
-        champsim::get_span_p(std::begin(inflight_tag_check), std::end(inflight_tag_check), tag_check_bw,
-                             [is_ready, is_translated](const auto& pkt) { return is_ready(pkt) && is_translated(pkt); });
-    auto hits_end = std::stable_partition(tag_check_ready_begin, tag_check_ready_end, [this](const auto& pkt) { return this->try_hit(pkt); });
+    auto tag_check_ready_begin = std::begin(inflight_tag_check);
+    auto tag_check_ready_end = tag_check_ready_begin;
+    auto slots = tag_check_bw.amount_remaining();
+    const bool arbitrate = directory && directory_level == champsim::coherence_level::l1d;
+    while (slots > 0 && tag_check_ready_end != std::end(inflight_tag_check) && is_ready(*tag_check_ready_end) && is_translated(*tag_check_ready_end)) {
+      auto& pkt = *tag_check_ready_end++;
+      if (arbitrate && pkt.trace_pa_valid && (pkt.type == access_type::LOAD || pkt.type == access_type::WRITE)) {
+        const auto granted = pkt.coherence.granted;
+        const auto ready = directory->ready(pkt.coherence, pkt.address, directory_cpu, pkt.type == access_type::WRITE, pkt.trace_width, current_time, warmup);
+        // A new grant or a tag probe consumes a slot. Polling a pending
+        // transfer must not block ready hits to unrelated lines.
+        if (!ready && granted == pkt.coherence.granted)
+          continue;
+      }
+      --slots;
+    }
+    if (arbitrate) {
+      tag_check_ready_end = std::stable_partition(tag_check_ready_begin, tag_check_ready_end, [this](const auto& pkt) {
+        return !pkt.coherence.ticket || (pkt.coherence.granted && pkt.coherence.time <= current_time);
+      });
+    }
+    auto hits_end = std::stable_partition(tag_check_ready_begin, tag_check_ready_end, [this](const auto& pkt) {
+      if (!this->try_hit(pkt))
+        return false;
+      if (pkt.coherence.granted)
+        directory->complete(pkt.address);
+      return true;
+    });
     auto finish_tag_check_end = std::stable_partition(hits_end, tag_check_ready_end, do_handle_miss);
     tag_check_bw.consume(std::distance(tag_check_ready_begin, finish_tag_check_end));
     inflight_tag_check.erase(tag_check_ready_begin, finish_tag_check_end);
@@ -771,6 +827,8 @@ long CACHE::invalidate_entry(champsim::address inval_addr)
   auto inv_way = std::find_if(begin, end, [matches](const auto& way) { return way.valid && matches(way); });
 
   if (inv_way != end) {
+    if (directory)
+      directory->evict(inv_way->address, directory_cpu, directory_level);
     inv_way->valid = false;
   }
 

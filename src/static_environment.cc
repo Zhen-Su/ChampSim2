@@ -431,12 +431,19 @@ champsim::static_environment::static_environment(const runtime_config& cfg)
                             .virtual_memory(&vmem));
   }
 
+  coherence_config coherence{cfg, defs::num_cpus};
+  if (coherence.enabled)
+    directory = std::make_unique<coherence_directory>(std::move(coherence));
   cores.reserve(defs::num_cpus);
   auto atomic_lines = std::make_shared<champsim::aarch64::atomic_lines>();
   for (std::size_t cpu = 0; cpu < defs::num_cpus; ++cpu) {
     const auto key = core_key(cpu);
     auto& l1i = caches.at(1 + (cpu * 6) + 3);
     auto& l1d = caches.at(1 + (cpu * 6) + 2);
+    if (directory && defs::num_cpus > 1) {
+      l1d.connect_coherence(*directory, cpu, coherence_level::l1d);
+      caches.at(1 + (cpu * 6) + 4).connect_coherence(*directory, cpu, coherence_level::l2);
+    }
     for (std::size_t peer = 0; peer < defs::num_cpus; ++peer) {
       if (peer != cpu)
         l1d.add_trace_peer(caches.at(1 + (peer * 6) + 2), caches.at(1 + (peer * 6) + 4));
@@ -543,6 +550,24 @@ std::vector<std::reference_wrapper<O3_CPU>> champsim::static_environment::cpu_vi
 std::vector<std::reference_wrapper<CACHE>> champsim::static_environment::cache_view() { return {std::begin(caches), std::end(caches)}; }
 std::vector<std::reference_wrapper<PageTableWalker>> champsim::static_environment::ptw_view() { return {std::begin(ptws), std::end(ptws)}; }
 champsim::memory_backend& champsim::static_environment::memory_view() { return *memory; }
+
+std::optional<champsim::coherence_statistics> champsim::static_environment::coherence_snapshot() const
+{
+  if (directory)
+    return directory->statistics();
+  return std::nullopt;
+}
+
+void champsim::static_environment::reset_coherence_stats()
+{
+  if (directory)
+    directory->reset_stats();
+}
+
+champsim::chrono::picoseconds champsim::static_environment::max_coherence_delay() const
+{
+  return directory ? directory->max_transport_delay() : chrono::picoseconds{};
+}
 
 std::vector<std::reference_wrapper<champsim::operable>> champsim::static_environment::operable_view()
 {

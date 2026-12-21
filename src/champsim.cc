@@ -75,6 +75,7 @@ phase_stats do_phase(const phase_info& phase, environment& env, std::vector<trac
   auto [phase_name, is_warmup, length, trace_index, trace_names] = phase;
 
   // Initialize phase
+  env.reset_coherence_stats();
   for (champsim::operable& op : operables) {
     op.warmup = is_warmup;
     op.begin_phase();
@@ -213,6 +214,7 @@ phase_stats do_phase(const phase_info& phase, environment& env, std::vector<trac
   stats.roi_ramulator2 = std::move(memory_stats.roi_ramulator2);
   stats.sim_numa = std::move(memory_stats.sim_numa);
   stats.roi_numa = std::move(memory_stats.roi_numa);
+  stats.coherence = env.coherence_snapshot();
 
   return stats;
 }

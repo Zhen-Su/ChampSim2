@@ -19,11 +19,13 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "cache_stats.h"
+#include "coherence_stats.h"
 #include "core_stats.h"
 #include "dram_stats.h"
 #include "memory_stats.h"
@@ -47,6 +49,7 @@ struct phase_stats {
   std::vector<dram_stats> roi_dram_stats, sim_dram_stats;
   std::optional<ramulator2_statistics> roi_ramulator2{}, sim_ramulator2{};
   std::optional<numa_statistics> sim_numa{}, roi_numa{};
+  std::optional<coherence_statistics> coherence{};
 };
 
 } // namespace champsim

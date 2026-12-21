@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -10,6 +11,10 @@
 namespace champsim
 {
 class runtime_config;
+
+// Memory routing and coherence share the same row format and value range.
+// The caller determines the default latency and the meaning of the diagonal.
+std::vector<std::vector<uint64_t>> parse_node_latencies(const char* key, std::string_view text, std::size_t nodes);
 
 struct numa_topology {
   std::size_t nodes;

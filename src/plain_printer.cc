@@ -245,6 +245,12 @@ std::vector<std::string> champsim::plain_printer::format(champsim::phase_stats& 
   if (stats.roi_numa) {
     print_numa(*stats.roi_numa);
   }
+  if (stats.coherence) {
+    lines.emplace_back("");
+    lines.emplace_back("Coherence Statistics");
+    for (const auto& [name, value] : stats.coherence->counters())
+      lines.push_back(fmt::format("{} = {}", name, value));
+  }
 
   return lines;
 }

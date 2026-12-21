@@ -33,6 +33,7 @@
 namespace
 {
 using entry = std::pair<std::string, std::string>;
+std::string native_value(const champsim::native_scalar& value);
 
 constexpr std::array access_types{access_type::LOAD, access_type::RFO, access_type::PREFETCH, access_type::WRITE, access_type::TRANSLATION};
 
@@ -322,7 +323,7 @@ std::vector<std::string> champsim::toml_printer::format(champsim::phase_stats& s
   // so it is written only on request; [meta].sim_stats records which, so its
   // absence is never ambiguous. Note this is NOT the plain printer's rule,
   // which keys the same decision on NUM_CPUS > 1.
-  const auto emit_section = [&lines, &root](std::string_view section, auto& cores, auto& caches, auto& channels, const auto& native, const auto& numa) {
+  const auto emit_section = [&lines, &root, &stats](std::string_view section, auto& cores, auto& caches, auto& channels, const auto& native, const auto& numa) {
     for (std::size_t i = 0; i < std::size(cores); ++i) {
       append_block(lines, format(cores.at(i), fmt::format("{}.{}.core.cpu{}", root, section, i)));
     }
@@ -339,6 +340,12 @@ std::vector<std::string> champsim::toml_printer::format(champsim::phase_stats& s
     }
     if (numa) {
       append_block(lines, format(*numa, fmt::format("{}.{}.numa", root, section)));
+    }
+    if (stats.coherence) {
+      std::vector<entry> counters;
+      for (const auto& [name, value] : stats.coherence->counters())
+        counters.emplace_back(name, native_value(value));
+      emit_table(lines, fmt::format("{}.{}.coherence", root, section), counters);
     }
   };
 

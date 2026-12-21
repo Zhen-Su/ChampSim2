@@ -38,6 +38,9 @@ public:
   std::vector<std::reference_wrapper<CACHE>> cache_view() final;
   std::vector<std::reference_wrapper<PageTableWalker>> ptw_view() final;
   memory_backend& memory_view() final;
+  std::optional<coherence_statistics> coherence_snapshot() const final;
+  void reset_coherence_stats() final;
+  [[nodiscard]] chrono::picoseconds max_coherence_delay() const;
   std::vector<std::reference_wrapper<operable>> operable_view() final;
 
   // The per-core component names, which are also the runtime-configuration
@@ -73,6 +76,7 @@ private:
   std::vector<channel> channels;
   std::unique_ptr<memory_backend> memory;
   VirtualMemory vmem;
+  std::unique_ptr<coherence_directory> directory;
   std::vector<PageTableWalker> ptws;
   std::vector<CACHE> caches;
   std::vector<O3_CPU> cores;

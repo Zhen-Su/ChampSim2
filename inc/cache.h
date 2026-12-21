@@ -42,6 +42,7 @@
 #include "champsim.h"
 #include "channel.h"
 #include "chrono.h"
+#include "coherence.h"
 #include "modules.h"
 #include "operable.h"
 #include "runtime_config.h"
@@ -76,6 +77,8 @@ class CACHE : public champsim::operable
     champsim::address trace_pa{};
     bool trace_pa_valid = false;
     bool trace_write_through = false;
+    uint8_t trace_width = 0;
+    champsim::coherence_request coherence{};
 
     uint8_t asid[2] = {std::numeric_limits<uint8_t>::max(), std::numeric_limits<uint8_t>::max()};
 
@@ -105,6 +108,7 @@ public:
     access_type type;
     bool prefetch_from_this;
     bool invalidated = false;
+    bool coherence_pending = false;
     bool publish_store = false;
     bool trace_pa_valid;
     bool pending_write;
@@ -161,6 +165,9 @@ private:
   std::deque<tag_lookup_type> translation_stash{};
   std::array<uint8_t, 2> prefetch_asid{0xff, 0xff};
   std::vector<CACHE*> trace_peers;
+  champsim::coherence_directory* directory = nullptr;
+  std::size_t directory_cpu = 0;
+  champsim::coherence_level directory_level = champsim::coherence_level::l1d;
   BLOCK* resident_line(champsim::address address);
   bool is_shared_store(const tag_lookup_type& packet) const;
   bool publish_trace_store(champsim::address address, uint32_t writer);
@@ -234,6 +241,7 @@ public:
   long invalidate_entry(champsim::address inval_addr);
   // Connect the other cores' private data caches once, after construction.
   void add_trace_peer(CACHE& l1d, CACHE& l2);
+  void connect_coherence(champsim::coherence_directory& shared, std::size_t core, champsim::coherence_level level);
   bool prefetch_line(champsim::address pf_addr, bool fill_this_level, uint32_t prefetch_metadata);
 
   [[deprecated]] bool prefetch_line(uint64_t pf_addr, bool fill_this_level, uint32_t prefetch_metadata);

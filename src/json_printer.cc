@@ -148,7 +148,7 @@ void to_json(nlohmann::json& j, const numa_statistics& stats)
 
 void to_json(nlohmann::json& j, const champsim::phase_stats& stats)
 {
-  const auto add_memory = [](auto& section, const auto& channels, const auto& native, const auto& numa) {
+  const auto add_memory = [&stats](auto& section, const auto& channels, const auto& native, const auto& numa) {
     if (native) {
       section.emplace("ramulator2", *native);
     } else {
@@ -161,6 +161,11 @@ void to_json(nlohmann::json& j, const champsim::phase_stats& stats)
     }
     if (numa) {
       section.emplace("numa", *numa);
+    }
+    if (stats.coherence) {
+      auto& counters = section["coherence"];
+      for (const auto& [name, value] : stats.coherence->counters())
+        counters[name] = value;
     }
   };
 

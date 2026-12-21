@@ -18,10 +18,12 @@
 #define ENVIRONMENT_H
 
 #include <functional>
+#include <optional>
 #include <string_view>
 #include <vector>
 
 #include "cache.h"
+#include "coherence_stats.h"
 #include "memory_backend.h"
 #include "ooo_cpu.h"
 #include "operable.h"
@@ -35,6 +37,8 @@ struct environment {
   virtual std::vector<std::reference_wrapper<PageTableWalker>> ptw_view() = 0;
   virtual memory_backend& memory_view() = 0;
   virtual std::vector<std::reference_wrapper<operable>> operable_view() = 0;
+  virtual std::optional<coherence_statistics> coherence_snapshot() const { return std::nullopt; }
+  virtual void reset_coherence_stats() {}
 };
 
 namespace configured

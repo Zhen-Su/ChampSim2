@@ -744,6 +744,7 @@ bool O3_CPU::do_complete_store(const LSQ_ENTRY& sq_entry)
   data_packet.v_address = sq_entry.virtual_address;
   data_packet.trace_pa = sq_entry.trace_pa;
   data_packet.trace_pa_valid = sq_entry.trace_pa_valid;
+  data_packet.trace_width = sq_entry.width;
   std::copy(sq_entry.asid.begin(), sq_entry.asid.end(), data_packet.asid);
   data_packet.instr_id = sq_entry.instr_id;
   data_packet.ip = sq_entry.ip;
@@ -764,6 +765,7 @@ bool O3_CPU::execute_load(const LSQ_ENTRY& lq_entry)
   data_packet.v_address = lq_entry.virtual_address;
   data_packet.trace_pa = lq_entry.trace_pa;
   data_packet.trace_pa_valid = lq_entry.trace_pa_valid;
+  data_packet.trace_width = lq_entry.width;
   std::copy(lq_entry.asid.begin(), lq_entry.asid.end(), data_packet.asid);
   data_packet.instr_id = lq_entry.instr_id;
   if (lq_entry.load_token != 0)

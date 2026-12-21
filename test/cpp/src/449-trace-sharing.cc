@@ -3,7 +3,9 @@
 #include <catch.hpp>
 
 #include "cache.h"
+#include "coherence.h"
 #include "defaults.hpp"
+#include "runtime_config.h"
 
 namespace
 {
@@ -18,6 +20,7 @@ auto access_packet(unsigned cpu, access_type type, bool tagged = true, champsim:
   pkt.response_requested = type == access_type::LOAD;
   pkt.address = pkt.trace_pa = pa;
   pkt.trace_pa_valid = tagged;
+  pkt.trace_width = tagged ? 8 : 0;
   pkt.v_address = champsim::address{0x1240 + cpu * 0x1000};
   pkt.asid[0] = static_cast<uint8_t>(cpu);
   return pkt;
@@ -78,7 +81,136 @@ struct two_cores {
     drain();
   }
 };
+
+struct coherent_pair {
+  static champsim::coherence_config settings()
+  {
+    champsim::runtime_config cfg;
+    cfg.set("coherence.enabled=true");
+    cfg.set("coherence.handoff_ns=4");
+    cfg.set("coherence.bandwidth_mbps=16000");
+    return champsim::coherence_config{cfg, 2};
+  }
+
+  champsim::coherence_directory dir{settings()};
+  two_cores env;
+
+  coherent_pair()
+  {
+    for (unsigned i = 0; i < 2; ++i) {
+      env.l1[i].connect_coherence(dir, i, champsim::coherence_level::l1d);
+      env.l2[i].connect_coherence(dir, i, champsim::coherence_level::l2);
+    }
+  }
+};
 } // namespace
+
+TEST_CASE_METHOD(coherent_pair, "A read of a peer's written line transfers data without querying the reader's L2", "[coherence][trace-sharing]")
+{
+  env.issue(access_packet(0, access_type::WRITE));
+  REQUIRE(line_present(env.l1[0]));
+  dir.reset_stats();
+  REQUIRE(env.core[1].add_rq(access_packet(1, access_type::LOAD)));
+  for (int i = 0; i < 8; ++i)
+    env.l1[1]._operate();
+  CHECK(env.core[1].returned.empty()); // Two ns cannot complete the four-ns handoff.
+  env.drain();
+  REQUIRE(env.core[1].returned.size() == 1);
+  CHECK(line_present(env.l1[1]));
+  CHECK(env.to_l2[1].sim_stats.RQ_TO_CACHE == 0);
+  const auto stats = dir.statistics();
+  CHECK(stats.read_requests == 1);
+  CHECK(stats.transfers == 1);
+  CHECK(stats.data_bytes == BLOCK_SIZE);
+  CHECK(stats.service_ps == 8500); // 4 ns plus an 8 B request and a 64 B reply at 16 GB/s.
+
+  // The two eight-byte stores use disjoint bytes of one physical line.
+  env.issue(access_packet(1, access_type::WRITE, true, champsim::address{0x4248}));
+  CHECK(dir.statistics().false_sharing_candidates == 1);
+}
+
+TEST_CASE_METHOD(coherent_pair, "An unrelated L1 hit can pass a pending handoff with one tag port", "[coherence][trace-sharing]")
+{
+  const champsim::address other{0x4440};
+  env.issue(access_packet(0, access_type::WRITE));
+  env.issue(access_packet(1, access_type::LOAD, true, other));
+  env.core[1].returned.clear();
+  env.l1[1].MAX_TAG = champsim::bandwidth::maximum_type{1};
+  REQUIRE(env.core[1].add_rq(access_packet(1, access_type::LOAD)));
+  REQUIRE(env.core[1].add_rq(access_packet(1, access_type::LOAD, true, other)));
+  env.drain();
+  REQUIRE(env.core[1].returned.size() == 2);
+  CHECK(env.core[1].returned.front().address == other);
+  CHECK(env.core[1].returned.back().address == shared_pa);
+}
+
+TEST_CASE_METHOD(coherent_pair, "A shared write upgrade waits for one invalidation ACK even on repeated queue stalls", "[coherence][trace-sharing]")
+{
+  const auto blocked = GENERATE(false, true);
+  env.issue(access_packet(0, access_type::LOAD));
+  env.issue(access_packet(1, access_type::LOAD));
+  REQUIRE(line_present(env.l1[0]));
+  REQUIRE(line_present(env.l1[1]));
+  dir.reset_stats();
+
+  if (blocked) {
+    // Keep the one-entry write queue occupied past the handoff latency.
+    REQUIRE(env.to_l2[0].add_wq(access_packet(0, access_type::WRITE, false)));
+    REQUIRE(env.core[0].add_wq(access_packet(0, access_type::WRITE)));
+    for (int i = 0; i < 96; ++i)
+      env.l1[0]._operate();
+    REQUIRE(env.to_l2[0].sim_stats.WQ_FULL > 0);
+    env.to_l2[0].WQ.pop_front();
+    env.drain();
+  } else {
+    env.issue(access_packet(0, access_type::WRITE));
+  }
+  CHECK_FALSE(line_present(env.l1[1]));
+  CHECK_FALSE(line_present(env.l2[1]));
+  CHECK(env.to_llc[0].sim_stats.WQ_TO_CACHE == 1);
+  const auto stats = dir.statistics();
+  CHECK(stats.upgrades == 1);
+  CHECK(stats.invalidations == 1);
+  CHECK(stats.acknowledgements == 1);
+  CHECK(stats.control_bytes == 16);
+  CHECK(stats.service_ps == 5000); // The retry never charges a second request or ACK.
+}
+
+TEST_CASE_METHOD(coherent_pair, "Untagged accesses bypass coherence and warmup does not charge a handoff", "[coherence][trace-sharing]")
+{
+  const auto warm = GENERATE(false, true);
+  for (auto* cache : env.caches)
+    cache->warmup = warm;
+  env.issue(access_packet(0, access_type::WRITE, warm));
+  env.issue(access_packet(1, access_type::LOAD, warm));
+  CHECK(env.core[1].returned.size() == 1);
+  const auto stats = dir.statistics();
+  CHECK(stats.service_ps == 0);
+  CHECK(stats.queue_delay_ps == 0);
+  CHECK(stats.line_wait_ps == 0);
+  if (!warm) {
+    CHECK(stats.read_requests == 0);
+    CHECK(stats.exclusive_requests == 0);
+    CHECK(stats.transfers == 0);
+    CHECK(line_present(env.l1[0], true));
+  }
+}
+
+TEST_CASE_METHOD(coherent_pair, "Cold reads and writes from different cores retire the same line in either order", "[coherence][trace-sharing]")
+{
+  const auto writer = GENERATE(0u, 1u);
+  const auto reader = 1u - writer;
+  REQUIRE(env.core[writer].add_wq(access_packet(writer, access_type::WRITE)));
+  REQUIRE(env.core[reader].add_rq(access_packet(reader, access_type::LOAD)));
+  env.drain();
+  REQUIRE(env.core[reader].returned.size() == 1);
+  REQUIRE(env.to_llc[writer].sim_stats.WQ_TO_CACHE == 1);
+  CHECK(dir.statistics().exclusive_requests == 1);
+  CHECK(dir.statistics().read_requests == 1);
+  // A stuck ticket can survive the first reply and starve a later access.
+  env.issue(access_packet(reader, access_type::LOAD));
+  CHECK(env.core[reader].returned.size() == 2);
+}
 
 TEST_CASE_METHOD(two_cores, "A traced store invalidates remote private copies on both a miss and a hit", "[trace-sharing]")
 {

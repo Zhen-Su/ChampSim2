@@ -41,6 +41,19 @@ uint64_t number(std::string_view value, uint64_t maximum, const char* key)
 }
 } // namespace
 
+std::vector<std::vector<uint64_t>> champsim::parse_node_latencies(const char* key, std::string_view text, std::size_t nodes)
+{
+  if (nodes == 0 || nodes > 64)
+    throw std::runtime_error{"runtime config: numa.nodes must be between 1 and 64"};
+  std::vector<std::vector<uint64_t>> values(nodes, std::vector<uint64_t>(nodes));
+  for (std::size_t from = 0; from < nodes; ++from) {
+    auto row = field(text, ';', from + 1 == nodes, key);
+    for (std::size_t to = 0; to < nodes; ++to)
+      values[from][to] = number(field(row, ',', to + 1 == nodes, key), max_latency_ns, key);
+  }
+  return values;
+}
+
 champsim::numa_topology::numa_topology(const runtime_config& cfg, std::size_t cpu_count, uint64_t bytes_per_node)
     : nodes(cfg.positive_value<std::size_t>("numa.nodes", 2)), bandwidth_mbps(cfg.value<uint32_t>("numa.bandwidth_mbps", 0)),
       queue_size(cfg.positive_value<std::size_t>("numa.queue_size", 64)), fixed_node(cfg.value<std::size_t>("numa.fixed_node", 0)), capacity(bytes_per_node)
@@ -84,15 +97,14 @@ champsim::numa_topology::numa_topology(const runtime_config& cfg, std::size_t cp
     throw std::runtime_error{"runtime config: numa.remote_latency_ns must be at most 1000000"};
   constexpr auto matrix = "numa.extra_latency_ns";
   const auto latencies = cfg.value<std::string>(matrix, "");
-  std::string_view rows{latencies};
-  extra_latency_ns.assign(nodes, std::vector<uint64_t>(nodes, remote));
-  for (std::size_t from = 0; from < nodes; ++from) {
-    extra_latency_ns[from][from] = 0;
-    if (!latencies.empty()) {
-      auto row = field(rows, ';', from + 1 == nodes, matrix);
-      for (std::size_t to = 0; to < nodes; ++to)
-        extra_latency_ns[from][to] = number(field(row, ',', to + 1 == nodes, matrix), max_latency_ns, matrix);
-      if (extra_latency_ns[from][from] != 0)
+  if (latencies.empty()) {
+    extra_latency_ns.assign(nodes, std::vector<uint64_t>(nodes, remote));
+    for (std::size_t node = 0; node < nodes; ++node)
+      extra_latency_ns[node][node] = 0;
+  } else {
+    extra_latency_ns = parse_node_latencies(matrix, latencies, nodes);
+    for (std::size_t node = 0; node < nodes; ++node) {
+      if (extra_latency_ns[node][node] != 0)
         throw std::runtime_error{"runtime config: numa.extra_latency_ns must have a zero diagonal"};
     }
   }

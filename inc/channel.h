@@ -78,6 +78,7 @@ class channel
     // Private L2 should forward this L1D write to the shared LLC without
     // allocating a stale private copy after a remote invalidation.
     bool trace_write_through = false;
+    uint8_t trace_width = 0; // Physical fragment size, zero if unavailable.
   };
 
   struct response {
