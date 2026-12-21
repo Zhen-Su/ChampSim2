@@ -21,6 +21,10 @@
 #define CS_REG_SP     6
 #define CS_REG_FLAGS  25
 #define CS_REG_PC     26
+#define CS_REG_V0     96   /* V0-V31 and their Z0-Z31 aliases */
+#define CS_REG_P0     128  /* P0-P15 */
+#define CS_REG_FFR    144
+#define CS_REG_ZA     145  /* one dependency for the entire array */
 
 typedef struct {
   bool    ok;

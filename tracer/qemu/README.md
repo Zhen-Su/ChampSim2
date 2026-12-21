@@ -354,6 +354,33 @@ registers and writes only NZCV. `ADDS W2, W2, #1` writes both W2 and NZCV.
 `SXTW X6, W2` and `LSR X5, X4, #32` have a single input, while `BFI`
 reads the previous destination to preserve the other bits.
 
+### Scalable vector and matrix dependencies
+
+Use Capstone 5 for SVE, SVE2 and SME. The converter has explicit operand
+rules for common instructions because Capstone 5.0.7 can decode them with
+empty access flags. The [decoder tests](converter/tests/decode_aarch64_test.c)
+cover predicate setup and testing, predicated loads and stores, arithmetic,
+first-fault state, outer products and ZA slice transfers.
+
+| Register | Trace IDs | Dependency model |
+| --- | --- | --- |
+| Z0–Z31 | 96–127 | Each Z register shares the corresponding V register's ID. |
+| P0–P15 | 128–143 | Independent predicate registers |
+| FFR | 144 | First-fault and non-faulting loads conservatively read and update FFR. |
+| ZA | 145 | One array. Partial writes preserve the previous ZA dependency. |
+
+For example, `LD1W {Z17.S}, P3/Z, [X4]` reads P3 and X4 and writes Z17.
+Merging operations such as `ABS Z1.S, P2/M, Z3.S` also read the old Z1.
+The decoder tracks whole registers. It does not simulate individual lanes,
+vector length, streaming-mode transitions or the contents of ZA.
+
+Check **Decode failures** after conversion. Unsupported SVE and SME
+encodings count as failures, including forms with no established operand
+roles. The v2 limits still apply. For example, an indexed ST4W with four
+vectors, a predicate, a base and an index needs seven source registers
+and stops conversion. Check the plugin log for dropped memory accesses
+when tracing long vectors.
+
 ### AArch64 extensions in v2
 
 The converter sets these feature bits in `reserved[1]` as applicable.
@@ -399,7 +426,7 @@ record layout but ignore the new bits and dependencies.
 ### Format and limits
 
 - The converter accepts little-endian A64 instructions in CSTF v3
-  (`arch=1`). AArch32 and full SVE dependencies are outside its scope.
+  (`arch=1`). AArch32 is outside its scope.
   An undecodable instruction keeps its PC and memory accesses, with
   integer type and no register dependencies.
 - Each v2 record occupies 512 bytes before compression. It carries an

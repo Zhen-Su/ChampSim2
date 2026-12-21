@@ -26,7 +26,8 @@ EXTENDED_REGISTERS = 0x08
 QEMU_RAW2CHAMPSIM = 4
 
 SP, PC, LR = 6, 26, 94
-VALID_IDS = {0, SP, 25, PC, 200, *range(64, 95), *range(96, 128)}
+SCALABLE_IDS = set(range(128, 146))  # P0-P15, FFR and ZA. Z0-Z31 alias V0-V31.
+VALID_IDS = {0, SP, 25, PC, 200, *range(64, 95), *range(96, 128), *SCALABLE_IDS}
 
 
 class Branch(IntEnum):
@@ -100,6 +101,8 @@ def check_record(rec, index):
         src += rec[EXTRA_SRC]
     if not VALID_IDS.issuperset(src + dst):
         raise SystemExit(f"Record {index}: invalid AArch64 register in {list(src + dst)}")
+    if not SCALABLE_IDS.isdisjoint(src + dst) and rec[INSTR_TYPE] != SIMD:
+        raise SystemExit(f"Record {index}: predicate, FFR or ZA register on a non-SIMD instruction")
     for regs in (src, dst):
         ids = list(filter(None, regs))
         if len(set(ids)) != len(ids):

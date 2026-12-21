@@ -271,6 +271,82 @@ static const golden_row_t GOLDEN[] = {
     FADD_src, 2, FADD_dst, 1 },
   { "ADD V0.4S,V1.4S,V2.4S",    {0x20,0x84,0xa2,0x4e}, 0, INSTR_TYPE_SIMD,
     ADDV_src, 2, ADDV_dst, 1 },
+#if CS_API_MAJOR >= 5
+  /* Assembled with GNU as for armv9-a+sve2+sme. Z0-Z31 share IDs with
+   * V0-V31. P0-P15, FFR and ZA have independent IDs above that range. */
+  { "PTRUE P15.B", {0xef,0xe3,0x18,0x25}, 0, INSTR_TYPE_SIMD,
+    NULL, 0, (const uint8_t[]){143}, 1 },
+  { "PTRUES P1.H", {0xe1,0xe3,0x59,0x25}, 0, INSTR_TYPE_SIMD,
+    NULL, 0, (const uint8_t[]){129, 25}, 2 },
+  { "WHILELT P2.D,X3,X4", {0x62,0x14,0xe4,0x25}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){67, 68}, 2, (const uint8_t[]){130, 25}, 2 },
+  { "PTEST P2,P3.B", {0x60,0xc8,0x50,0x25}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){130, 131}, 2, (const uint8_t[]){25}, 1 },
+  { "SETFFR", {0x00,0x90,0x2c,0x25}, 0, INSTR_TYPE_SIMD,
+    NULL, 0, (const uint8_t[]){144}, 1 },
+  { "WRFFR P3.B", {0x60,0x90,0x28,0x25}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){131}, 1, (const uint8_t[]){144}, 1 },
+  { "RDFFR P4.B", {0x04,0xf0,0x19,0x25}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){144}, 1, (const uint8_t[]){132}, 1 },
+  { "RDFFRS P4.B,P3/Z", {0x64,0xf0,0x58,0x25}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){144, 131}, 2, (const uint8_t[]){132, 25}, 2 },
+  { "LDFF1W {Z2.S},P3/Z,[X4]", {0x82,0x6c,0x5f,0xa5}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){131, 68, 144}, 3, (const uint8_t[]){98, 144}, 2 },
+  { "LDNF1W {Z2.S},P3/Z,[X4]", {0x82,0xac,0x50,0xa5}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){131, 68, 144}, 3, (const uint8_t[]){98, 144}, 2 },
+  { "LD1W {Z17.S},P3/Z,[X4]", {0x91,0xac,0x40,0xa5}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){131, 68}, 2, (const uint8_t[]){113}, 1 },
+  { "LD1B {Z0.B},P0/Z,[SP]", {0xe0,0xa3,0x00,0xa4}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){128, 6}, 2, (const uint8_t[]){96}, 1 },
+  { "ST1D {Z31.D},P7,[X1,X2,LSL #3]", {0x3f,0x5c,0xe2,0xe5}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){127, 135, 65, 66}, 4, NULL, 0 },
+  { "LD1W {Z20.S},P5/Z,[X2,Z0.S,UXTW #2]", {0x54,0x54,0x20,0x85}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){133, 66, 96}, 3, (const uint8_t[]){116}, 1 },
+  { "LD4W {Z30.S-Z1.S},P2/Z,[X2,X3,LSL #2]", {0x5e,0xc8,0x63,0xa5}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){130, 66, 67}, 3, (const uint8_t[]){126, 127, 96, 97}, 4 },
+  { "STR P3,[X0]", {0x03,0x00,0x80,0xe5}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){131, 64}, 2, NULL, 0 },
+  { "ADD Z1.S,P2/M,Z1.S,Z3.S", {0x61,0x08,0x80,0x04}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){97, 130, 99}, 3, (const uint8_t[]){97}, 1 },
+  { "ADD Z1.S,Z2.S,Z3.S", {0x41,0x00,0xa3,0x04}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){98, 99}, 2, (const uint8_t[]){97}, 1 },
+  { "FMLA Z1.S,P2/M,Z3.S,Z4.S", {0x61,0x08,0xa4,0x65}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){97, 130, 99, 100}, 4, (const uint8_t[]){97}, 1 },
+  { "ABS Z1.S,P2/M,Z3.S", {0x61,0xa8,0x96,0x04}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){97, 130, 99}, 3, (const uint8_t[]){97}, 1 },
+  { "SEL Z1.D,P2,Z3.D,Z4.D", {0x61,0xc8,0xe4,0x05}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){130, 99, 100}, 3, (const uint8_t[]){97}, 1 },
+  { "MOV Z1.D,P3/Z,#5", {0xa1,0x00,0xd3,0x05}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){131}, 1, (const uint8_t[]){97}, 1 },
+  { "MOV Z1.D,P3/M,#5", {0xa1,0x40,0xd3,0x05}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){97, 131}, 2, (const uint8_t[]){97}, 1 },
+  { "MOVPRFX Z2.D,P1/Z,Z5.D", {0xa2,0x24,0xd0,0x04}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){129, 101}, 2, (const uint8_t[]){98}, 1 },
+  { "CMPEQ P2.S,P4/Z,Z0.S,Z1.S", {0x02,0xb0,0x81,0x24}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){132, 96, 97}, 3, (const uint8_t[]){130, 25}, 2 },
+  { "SQADD Z0.B,P1/M,Z0.B,Z2.B", {0x40,0x84,0x18,0x44}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){96, 129, 98}, 3, (const uint8_t[]){96}, 1 },
+  { "SADDLB Z0.S,Z1.H,Z2.H", {0x20,0x00,0x82,0x45}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){97, 98}, 2, (const uint8_t[]){96}, 1 },
+  { "SDOT Z0.S,Z1.B,Z2.B", {0x20,0x00,0x82,0x44}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){96, 97, 98}, 3, (const uint8_t[]){96}, 1 },
+  { "ZERO {ZA}", {0xff,0x00,0x08,0xc0}, 0, INSTR_TYPE_SIMD,
+    NULL, 0, (const uint8_t[]){145}, 1 },
+  { "ZERO {ZA1.S}", {0x22,0x00,0x08,0xc0}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){145}, 1, (const uint8_t[]){145}, 1 },
+  { "FMOPA ZA1.S,P2/M,P3/M,Z4.S,Z5.S", {0x81,0x68,0x85,0x80}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){145, 130, 131, 100, 101}, 5, (const uint8_t[]){145}, 1 },
+  { "SMOPA ZA0.S,P0/M,P1/M,Z2.B,Z3.B", {0x40,0x20,0x83,0xa0}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){145, 128, 129, 98, 99}, 5, (const uint8_t[]){145}, 1 },
+  { "MOVA ZA2H.S[W12,0],P2/M,Z5.S", {0xa8,0x08,0x80,0xc0}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){145, 76, 130, 101}, 4, (const uint8_t[]){145}, 1 },
+  { "MOVA Z5.S,P2/M,ZA2H.S[W12,0]", {0x05,0x09,0x82,0xc0}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){101, 130, 145, 76}, 4, (const uint8_t[]){101}, 1 },
+  { "LD1W {ZA2H.S[W12,0]},P1/Z,[X2,X3,LSL #2]", {0x48,0x04,0x83,0xe0}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){145, 76, 129, 66, 67}, 5, (const uint8_t[]){145}, 1 },
+  { "ST1W {ZA2H.S[W12,0]},P1,[X2,X3,LSL #2]", {0x48,0x04,0xa3,0xe0}, 0, INSTR_TYPE_SIMD,
+    (const uint8_t[]){145, 76, 129, 66, 67}, 5, NULL, 0 },
+#endif
 };
 
 #define NUM_GOLDEN (sizeof(GOLDEN) / sizeof(GOLDEN[0]))
@@ -373,6 +449,21 @@ int main(void)
       ++npass;
     }
   }
+#if CS_API_MAJOR >= 5
+  /* Four vector sources plus predicate, base and index exceeds v2. */
+  const uint8_t st4w[] = {0x5e,0x68,0x63,0xe5};
+  if (!decode_aarch64(st4w, 4).reg_overflow) {
+    puts("FAIL [ST4W]: expected seven-source overflow");
+    ++nfail;
+  } else ++npass;
+
+  /* No access flags and no rule for HISTCNT. Do not invent dependencies. */
+  const uint8_t unsupported[] = {0x61,0xc8,0xa4,0x45};
+  if (decode_aarch64(unsupported, 4).ok) {
+    puts("FAIL [HISTCNT]: expected unsupported instruction");
+    ++nfail;
+  } else ++npass;
+#endif
   printf("PASS %d/%d\n", npass, npass + nfail);
   return nfail != 0;
 }

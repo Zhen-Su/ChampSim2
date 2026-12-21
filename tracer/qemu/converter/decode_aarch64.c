@@ -22,6 +22,7 @@
 
 #include <capstone/capstone.h>
 #include <capstone/arm64.h>
+#include <string.h>
 
 /* ================================================================
  * arm64 register -> ChampSim register ID
@@ -34,7 +35,9 @@
  *   64-92    = X0-X28 / W0-W28
  *   93       = X29/W29 (FP)
  *   94       = X30/W30 (LR)
- *   96-127   = V/Q/D/S/H/B 0-31 (one SIMD/FP reg per index, all views fold)
+ *   96-127   = Z/V/Q/D/S/H/B 0-31 (one SIMD/FP reg per index, all views fold)
+ *   128-143  = P0-P15
+ *   144-145  = FFR and ZA (including all overlapping tiles and slices)
  *   200      = other/system register
  * ================================================================ */
 
@@ -63,6 +66,12 @@ static uint8_t map_arm64_register(unsigned reg)
   if (reg >= ARM64_REG_S0  && reg <= ARM64_REG_S31) return (uint8_t)(96 + (reg - ARM64_REG_S0));
   if (reg >= ARM64_REG_H0  && reg <= ARM64_REG_H31) return (uint8_t)(96 + (reg - ARM64_REG_H0));
   if (reg >= ARM64_REG_B0  && reg <= ARM64_REG_B31) return (uint8_t)(96 + (reg - ARM64_REG_B0));
+#if CS_API_MAJOR >= 5
+  if (reg >= ARM64_REG_Z0 && reg <= ARM64_REG_Z31) return (uint8_t)(CS_REG_V0 + (reg - ARM64_REG_Z0));
+  if (reg >= ARM64_REG_P0 && reg <= ARM64_REG_P15) return (uint8_t)(CS_REG_P0 + (reg - ARM64_REG_P0));
+  if (reg == ARM64_REG_FFR) return CS_REG_FFR;
+  if (reg == ARM64_REG_ZA || (reg >= ARM64_REG_ZAB0 && reg <= ARM64_REG_ZAS3)) return CS_REG_ZA;
+#endif
   if (reg == ARM64_REG_INVALID)                     return CS_REG_NONE;
   return 200; /* other/system */
 }
@@ -89,6 +98,137 @@ static void add_dst(decoded_regs_t *o, uint8_t id)
   if (o->n_dst < MAX_DECODED_DESTINATIONS) o->dst_regs[o->n_dst++] = id;
   else o->reg_overflow = true;
 }
+
+#if CS_API_MAJOR >= 5
+/* Capstone 5.0.7 supplies the operands for SVE/SME but commonly leaves
+ * access, implicit registers and groups empty. Only assign roles to known
+ * instructions. An unsupported form follows the normal decode failure path. */
+static bool decode_scalable(decoded_regs_t *o, const cs_insn *insn, uint32_t op)
+{
+  const cs_arm64 *a = &insn->detail->arm64;
+  unsigned outputs = 1;
+  /* Capstone 5 exposes the merge/zero qualifier only in its operand text.
+   * A merging destination preserves inactive lanes, even for MOV aliases. */
+  bool merge = strstr(insn->op_str, "/m") != NULL;
+  bool flags = false;
+
+  switch (insn->id) {
+    case ARM64_INS_ZERO: /* The tile mask is absent from Capstone's operands. */
+      if ((op & 0xffu) != 0xffu) add_src(o, CS_REG_ZA);
+      add_dst(o, CS_REG_ZA);
+      return true;
+    case ARM64_INS_SETFFR:
+      add_dst(o, CS_REG_FFR);
+      return true;
+    case ARM64_INS_WRFFR:
+      add_dst(o, CS_REG_FFR);
+      outputs = 0;
+      break;
+    case ARM64_INS_RDFFR: case ARM64_INS_RDFFRS:
+      add_src(o, CS_REG_FFR);
+      flags = insn->id == ARM64_INS_RDFFRS;
+      break;
+    case ARM64_INS_LDFF1B: case ARM64_INS_LDFF1H: case ARM64_INS_LDFF1W: case ARM64_INS_LDFF1D:
+    case ARM64_INS_LDFF1SB: case ARM64_INS_LDFF1SH: case ARM64_INS_LDFF1SW:
+    case ARM64_INS_LDNF1B: case ARM64_INS_LDNF1H: case ARM64_INS_LDNF1W: case ARM64_INS_LDNF1D:
+    case ARM64_INS_LDNF1SB: case ARM64_INS_LDNF1SH: case ARM64_INS_LDNF1SW:
+      /* A suppressed fault may clear part of FFR. */
+      add_src(o, CS_REG_FFR);
+      add_dst(o, CS_REG_FFR);
+      break;
+    case ARM64_INS_LD2B: case ARM64_INS_LD2H: case ARM64_INS_LD2W: case ARM64_INS_LD2D:
+      outputs = 2;
+      break;
+    case ARM64_INS_LD3B: case ARM64_INS_LD3H: case ARM64_INS_LD3W: case ARM64_INS_LD3D:
+      outputs = 3;
+      break;
+    case ARM64_INS_LD4B: case ARM64_INS_LD4H: case ARM64_INS_LD4W: case ARM64_INS_LD4D:
+      outputs = 4;
+      break;
+    case ARM64_INS_STR:
+    case ARM64_INS_ST1B: case ARM64_INS_ST1H: case ARM64_INS_ST1W: case ARM64_INS_ST1D: case ARM64_INS_ST1Q:
+    case ARM64_INS_ST2B: case ARM64_INS_ST2H: case ARM64_INS_ST2W: case ARM64_INS_ST2D:
+    case ARM64_INS_ST3B: case ARM64_INS_ST3H: case ARM64_INS_ST3W: case ARM64_INS_ST3D:
+    case ARM64_INS_ST4B: case ARM64_INS_ST4H: case ARM64_INS_ST4W: case ARM64_INS_ST4D:
+    case ARM64_INS_STNT1B: case ARM64_INS_STNT1H: case ARM64_INS_STNT1W: case ARM64_INS_STNT1D:
+    case ARM64_INS_PRFB: case ARM64_INS_PRFH: case ARM64_INS_PRFW: case ARM64_INS_PRFD:
+      outputs = 0;
+      break;
+    case ARM64_INS_PTEST:
+      outputs = 0;
+      flags = true;
+      break;
+    case ARM64_INS_PTRUES: case ARM64_INS_ANDS: case ARM64_INS_ORRS: case ARM64_INS_EORS:
+    case ARM64_INS_BICS: case ARM64_INS_MOVS:
+    case ARM64_INS_WHILELT: case ARM64_INS_WHILELE: case ARM64_INS_WHILEGT: case ARM64_INS_WHILEGE:
+    case ARM64_INS_WHILELO: case ARM64_INS_WHILELS: case ARM64_INS_WHILEHI: case ARM64_INS_WHILEHS:
+    case ARM64_INS_CMPEQ: case ARM64_INS_CMPNE: case ARM64_INS_CMPGE: case ARM64_INS_CMPGT:
+    case ARM64_INS_CMPHI: case ARM64_INS_CMPHS: case ARM64_INS_CMPLE: case ARM64_INS_CMPLO:
+    case ARM64_INS_CMPLS: case ARM64_INS_CMPLT:
+    case ARM64_INS_FCMEQ: case ARM64_INS_FCMNE: case ARM64_INS_FCMGE: case ARM64_INS_FCMGT:
+    case ARM64_INS_FCMLE: case ARM64_INS_FCMLT: case ARM64_INS_FCMUO:
+      flags = true;
+      break;
+    case ARM64_INS_INCB: case ARM64_INS_INCH: case ARM64_INS_INCW: case ARM64_INS_INCD: case ARM64_INS_INCP:
+    case ARM64_INS_DECB: case ARM64_INS_DECH: case ARM64_INS_DECW: case ARM64_INS_DECD: case ARM64_INS_DECP:
+    case ARM64_INS_MLA: case ARM64_INS_MLS: case ARM64_INS_FMLA: case ARM64_INS_FMLS: case ARM64_INS_FADDA:
+    case ARM64_INS_SDOT: case ARM64_INS_UDOT: case ARM64_INS_FMMLA: case ARM64_INS_SMMLA: case ARM64_INS_UMMLA:
+    case ARM64_INS_FMOPA: case ARM64_INS_FMOPS: case ARM64_INS_BFMOPA: case ARM64_INS_BFMOPS:
+    case ARM64_INS_SMOPA: case ARM64_INS_SMOPS: case ARM64_INS_UMOPA: case ARM64_INS_UMOPS:
+    case ARM64_INS_SUMOPA: case ARM64_INS_SUMOPS: case ARM64_INS_USMOPA: case ARM64_INS_USMOPS:
+    case ARM64_INS_ADDHA: case ARM64_INS_ADDVA:
+      merge = true; /* accumulator, even without an explicit destination input */
+      break;
+    case ARM64_INS_PTRUE: case ARM64_INS_PFALSE:
+    case ARM64_INS_LDR:
+    case ARM64_INS_LD1B: case ARM64_INS_LD1H: case ARM64_INS_LD1W: case ARM64_INS_LD1D: case ARM64_INS_LD1Q:
+    case ARM64_INS_LD1SB: case ARM64_INS_LD1SH: case ARM64_INS_LD1SW:
+    case ARM64_INS_LDNT1B: case ARM64_INS_LDNT1H: case ARM64_INS_LDNT1W: case ARM64_INS_LDNT1D:
+    case ARM64_INS_LDNT1SB: case ARM64_INS_LDNT1SH: case ARM64_INS_LDNT1SW:
+    case ARM64_INS_LD1RB: case ARM64_INS_LD1RH: case ARM64_INS_LD1RW: case ARM64_INS_LD1RD:
+    case ARM64_INS_LD1RSB: case ARM64_INS_LD1RSH: case ARM64_INS_LD1RSW:
+    case ARM64_INS_LD1RQB: case ARM64_INS_LD1RQH: case ARM64_INS_LD1RQW: case ARM64_INS_LD1RQD:
+    case ARM64_INS_CNTB: case ARM64_INS_CNTH: case ARM64_INS_CNTW: case ARM64_INS_CNTD: case ARM64_INS_CNTP:
+    case ARM64_INS_ADDVL: case ARM64_INS_ADDPL: case ARM64_INS_RDVL:
+    case ARM64_INS_MOV: case ARM64_INS_MOVA: case ARM64_INS_MOVPRFX: case ARM64_INS_DUP: case ARM64_INS_SEL:
+    case ARM64_INS_AND: case ARM64_INS_ORR: case ARM64_INS_BIC: case ARM64_INS_EOR: case ARM64_INS_EOR3:
+    case ARM64_INS_ADD: case ARM64_INS_SUB: case ARM64_INS_SUBR: case ARM64_INS_MUL: case ARM64_INS_ABS:
+    case ARM64_INS_ASR: case ARM64_INS_LSL: case ARM64_INS_LSR: case ARM64_INS_NEG: case ARM64_INS_NOT:
+    case ARM64_INS_SDIV: case ARM64_INS_UDIV: case ARM64_INS_SMAX: case ARM64_INS_SMIN: case ARM64_INS_UMAX: case ARM64_INS_UMIN:
+    case ARM64_INS_FADD: case ARM64_INS_FSUB: case ARM64_INS_FMUL: case ARM64_INS_FDIV: case ARM64_INS_FABS:
+    case ARM64_INS_FNEG: case ARM64_INS_FSQRT: case ARM64_INS_FMAX: case ARM64_INS_FMIN: case ARM64_INS_FADDV:
+    case ARM64_INS_SADDV: case ARM64_INS_UADDV: case ARM64_INS_SQADD: case ARM64_INS_UQADD:
+    case ARM64_INS_SQSUB: case ARM64_INS_UQSUB: case ARM64_INS_SADDLB: case ARM64_INS_SADDLT:
+    case ARM64_INS_UADDLB: case ARM64_INS_UADDLT: case ARM64_INS_SMULLB: case ARM64_INS_SMULLT:
+    case ARM64_INS_UMULLB: case ARM64_INS_UMULLT:
+    case ARM64_INS_ZIP1: case ARM64_INS_ZIP2: case ARM64_INS_UZP1: case ARM64_INS_UZP2:
+    case ARM64_INS_TRN1: case ARM64_INS_TRN2:
+      break;
+    default:
+      return false;
+  }
+
+  if (!a->op_count || a->op_count < outputs) return false;
+  for (unsigned i = 0; i < a->op_count; ++i) {
+    const cs_arm64_op *operand = &a->operands[i];
+    const bool slice = operand->type == ARM64_OP_SME_INDEX;
+    if (operand->type == ARM64_OP_REG || slice) {
+      const uint8_t reg = map_arm64_register(slice ? operand->sme_index.reg : operand->reg);
+      if (i < outputs) add_dst(o, reg);
+      /* Updating just one ZA slice preserves the rest of the matrix. */
+      if (i >= outputs || merge || slice) add_src(o, reg);
+      if (slice) add_src(o, map_arm64_register(operand->sme_index.base));
+    } else if (i < outputs) {
+      return false;
+    } else if (operand->type == ARM64_OP_MEM) {
+      add_src(o, map_arm64_register(operand->mem.base));
+      add_src(o, map_arm64_register(operand->mem.index));
+    }
+  }
+  if (flags) add_dst(o, CS_REG_FLAGS);
+  return true;
+}
+#endif
 
 /* Encoded Wn/Xn fields use 31 for the zero register unless the instruction
  * explicitly allows SP. W and X views share one architectural register. */
@@ -293,6 +433,17 @@ decoded_regs_t decode_aarch64(const uint8_t *bytes, uint8_t size)
     if (insn) cs_free(insn, n);
     return o;
   }
+#if CS_API_MAJOR >= 5
+  /* A64 major encoding groups 0010 (SVE/SVE2) and 1xx0000 (SME).
+   * Match only after successful disassembly, before shared mnemonic aliases
+   * such as MOV or ADD can be confused with scalar and NEON operations. */
+  if ((op & 0x1e000000u) == 0x04000000u || (op & 0x9e000000u) == 0x80000000u) {
+    o.ok = decode_scalable(&o, insn, op);
+    if (o.ok) o.instr_type = INSTR_TYPE_SIMD;
+    cs_free(insn, n);
+    return o;
+  }
+#endif
   if (decode_integer_aliases(&o, op)) {
     o.ok = true;
     cs_free(insn, n);
