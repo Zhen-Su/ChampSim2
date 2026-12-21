@@ -20,7 +20,9 @@
 #include <chrono>
 #include <cstdio>
 #include <iostream>
+#include <limits>
 #include <numeric>
+#include <stdexcept>
 #include <vector>
 #include <fmt/chrono.h>
 #include <fmt/core.h>
@@ -39,7 +41,8 @@ std::chrono::seconds elapsed_time() { return std::chrono::duration_cast<std::chr
 namespace champsim
 {
 long do_cycle(std::vector<std::reference_wrapper<operable>>& operables, const std::vector<std::reference_wrapper<O3_CPU>>& cpus,
-              std::vector<tracereader>& traces, const std::vector<std::size_t>& trace_index, champsim::chrono::clock& global_clock)
+              std::vector<tracereader>& traces, const std::vector<std::size_t>& trace_index, std::vector<long long>& remaining,
+              champsim::chrono::clock& global_clock)
 {
   std::sort(std::begin(operables), std::end(operables),
             [](const champsim::operable& lhs, const champsim::operable& rhs) { return lhs.current_time < rhs.current_time; });
@@ -53,8 +56,12 @@ long do_cycle(std::vector<std::reference_wrapper<operable>>& operables, const st
   // Read from trace
   for (O3_CPU& cpu : cpus) {
     auto& trace = traces.at(trace_index.at(cpu.cpu));
-    for (auto pkt_count = cpu.IN_QUEUE_SIZE - static_cast<long>(std::size(cpu.input_queue)); !trace.eof() && pkt_count > 0; --pkt_count) {
+    // Single-pass readers must not let a wide retirement cycle consume part
+    // of the next phase. Bound admission at each warmup/measurement boundary.
+    auto& budget = remaining.at(cpu.cpu);
+    for (auto pkt_count = cpu.IN_QUEUE_SIZE - static_cast<long>(std::size(cpu.input_queue)); pkt_count > 0 && budget > 0 && !trace.eof(); --pkt_count) {
       cpu.input_queue.push_back(trace());
+      --budget;
     }
   }
 
@@ -76,6 +83,11 @@ phase_stats do_phase(const phase_info& phase, environment& env, std::vector<trac
   // The environment owns a fixed component set throughout a phase.
   const auto cpus = env.cpu_view();
   auto cycle_operables = operables;
+  constexpr auto unbounded = std::numeric_limits<long long>::max();
+  std::vector<long long> remaining(cpus.size(), unbounded);
+  for (const O3_CPU& cpu : cpus)
+    if (traces.at(trace_index.at(cpu.cpu)).single_pass())
+      remaining.at(cpu.cpu) = length;
 
   const auto time_quantum = std::accumulate(std::cbegin(operables), std::cend(operables), champsim::chrono::clock::duration::max(),
                                             [](const auto acc, const operable& y) { return std::min(acc, y.clock_period); });
@@ -98,7 +110,7 @@ phase_stats do_phase(const phase_info& phase, environment& env, std::vector<trac
     // Restore canonical order before sorting: retaining last cycle's sorted
     // order changes how equal-time operables are visited.
     std::copy(std::begin(operables), std::end(operables), std::begin(cycle_operables));
-    auto progress = do_cycle(cycle_operables, cpus, traces, trace_index, global_clock);
+    auto progress = do_cycle(cycle_operables, cpus, traces, trace_index, remaining, global_clock);
 
     if (progress == 0) {
       ++stalled_cycle;
@@ -111,6 +123,8 @@ phase_stats do_phase(const phase_info& phase, environment& env, std::vector<trac
     if (livelock_timer >= livelock_period) {
       // for each cpu
       for (O3_CPU& cpu : cpus) {
+        if (phase_complete[cpu.cpu])
+          continue;
         // for each threshold
         for (auto thres = std::begin(livelock_threshold); thres != std::end(livelock_threshold); thres++) {
           double livelock_ipc = std::ceil(cpu.sim_instr() - livelock_instr[cpu.cpu]) / std::ceil(livelock_period);
@@ -141,15 +155,22 @@ phase_stats do_phase(const phase_info& phase, environment& env, std::vector<trac
       abort();
     }
 
-    // If any trace reaches EOF, terminate all phases
-    if (std::any_of(std::begin(traces), std::end(traces), [](const auto& tr) { return tr.eof(); })) {
-      std::fill(std::begin(next_phase_complete), std::end(next_phase_complete), true);
-    }
-
-    // Check for phase finish
+    // Reader EOF only stops admission. Wait for all admitted instructions
+    // on this CPU to retire without truncating the other cores' workloads.
     for (O3_CPU& cpu : cpus) {
-      // Phase complete
-      next_phase_complete[cpu.cpu] = next_phase_complete[cpu.cpu] || (cpu.sim_instr() >= length);
+      if (phase_complete[cpu.cpu] || cpu.sim_instr() >= length) {
+        next_phase_complete[cpu.cpu] = true;
+        continue;
+      }
+      const auto index = trace_index.at(cpu.cpu);
+      if (traces.at(index).eof() && cpu.input_queue.empty() && cpu.IFETCH_BUFFER.empty() && cpu.DIB_HIT_BUFFER.empty() && cpu.DECODE_BUFFER.empty() &&
+          cpu.DISPATCH_BUFFER.empty() && cpu.ROB.empty()) {
+        if (length != unbounded || cpu.sim_instr() == 0)
+          throw std::runtime_error{fmt::format("trace '{}' exhausted in {} on CPU {} after {} retired instructions, before the requested {}. "
+                                               "Use a longer trace or reduce -w/-i.",
+                                               trace_names.at(index), phase_name, cpu.cpu, cpu.sim_instr(), length == unbounded ? 1 : length)};
+        next_phase_complete[cpu.cpu] = true;
+      }
     }
 
     for (O3_CPU& cpu : cpus) {

@@ -17,9 +17,12 @@
 #ifndef TRACEREADER_H
 #define TRACEREADER_H
 
+#include <algorithm>
+#include <array>
 #include <deque>
 #include <iterator>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -36,6 +39,7 @@ class tracereader
     virtual ~reader_concept() = default;
     virtual ooo_model_instr operator()() = 0;
     [[nodiscard]] virtual bool eof() const = 0;
+    [[nodiscard]] virtual uint64_t reopens() const = 0;
   };
 
   template <typename T>
@@ -45,6 +49,8 @@ class tracereader
 
     template <typename U>
     using has_eof = decltype(std::declval<U>().eof());
+    template <typename U>
+    using has_reopens = decltype(std::declval<const U&>().reopens());
 
     ooo_model_instr operator()() override { return intern_(); }
     [[nodiscard]] bool eof() const override
@@ -54,13 +60,20 @@ class tracereader
       }
       return false; // If an eof() member function is not provided, assume the trace never ends.
     }
+    [[nodiscard]] uint64_t reopens() const override
+    {
+      if constexpr (champsim::is_detected_v<has_reopens, T>)
+        return intern_.reopens();
+      return 0;
+    }
   };
 
   std::unique_ptr<reader_concept> pimpl_;
+  bool single_pass_;
 
 public:
   template <typename T, std::enable_if_t<!std::is_same_v<tracereader, T>, bool> = true>
-  tracereader(T&& val) : pimpl_(std::make_unique<reader_model<T>>(std::forward<T>(val)))
+  tracereader(T&& val, bool single_pass = false) : pimpl_(std::make_unique<reader_model<T>>(std::forward<T>(val))), single_pass_(single_pass)
   {
   }
 
@@ -72,6 +85,8 @@ public:
   }
 
   [[nodiscard]] auto eof() const { return pimpl_->eof(); }
+  [[nodiscard]] auto reopens() const { return pimpl_->reopens(); }
+  [[nodiscard]] bool single_pass() const { return single_pass_; }
 };
 
 template <typename T, typename F>
@@ -82,6 +97,7 @@ class bulk_tracereader
 
   uint8_t cpu;
   bool eof_ = false;
+  std::string source = "<stream>";
   F trace_file;
 
   constexpr static std::size_t buffer_size = 128;
@@ -99,10 +115,11 @@ class bulk_tracereader
 public:
   ooo_model_instr operator()();
 
-  bulk_tracereader(uint8_t cpu_idx, std::string tf) : cpu(cpu_idx), trace_file(tf) {}
+  bulk_tracereader(uint8_t cpu_idx, std::string tf) : cpu(cpu_idx), source(std::move(tf)), trace_file(source) {}
   bulk_tracereader(uint8_t cpu_idx, F&& file) : cpu(cpu_idx), trace_file(std::move(file)) {}
 
-  [[nodiscard]] bool eof() const { return trace_file.eof() && std::size(instr_buffer) <= refresh_thresh; }
+  // The last record has no successor, but must still be returned once.
+  [[nodiscard]] bool eof() const { return eof_ && instr_buffer.empty(); }
 };
 
 ooo_model_instr apply_branch_target(ooo_model_instr branch, const ooo_model_instr& target);
@@ -130,6 +147,13 @@ void bulk_tracereader<T, F>::refill()
   trace_file.read(reinterpret_cast<char*>(std::data(trace_read_buf)), std::size(trace_read_buf) * sizeof(T));
   bytes_read = static_cast<std::size_t>(trace_file.gcount());
   eof_ = trace_file.eof();
+  if (!eof_ && bytes_read != std::size(trace_read_buf) * sizeof(T))
+    throw std::runtime_error{"trace '" + source + "': input read failed"};
+  if (bytes_read % sizeof(T) != 0)
+    throw std::runtime_error{"trace '" + source + "': partial record at EOF (" + std::to_string(bytes_read % sizeof(T)) + " of " + std::to_string(sizeof(T)) +
+                             " bytes)"};
+  if (bytes_read == 0 && instr_buffer.empty())
+    throw std::runtime_error{"trace '" + source + "': empty input"};
 
   // Inflate trace format into core model instructions
   auto begin = std::begin(trace_read_buf);
@@ -144,7 +168,10 @@ template <typename T, typename F>
 ooo_model_instr bulk_tracereader<T, F>::operator()()
 {
   if (std::size(instr_buffer) <= refresh_thresh) {
-    refill();
+    if (!eof_)
+      refill();
+    else if (instr_buffer.empty())
+      throw std::runtime_error{"trace '" + source + "': read past EOF"};
   }
 
   auto retval = std::move(instr_buffer.front());
@@ -156,8 +183,8 @@ ooo_model_instr bulk_tracereader<T, F>::operator()()
 std::string get_fptr_cmd(std::string_view fname);
 
 // True when the first record of this v2 trace declares an explicit branch type
-// (or when the file cannot be read far enough to tell). See the definition in
-// tracereader.cc for why this is not a member of bulk_tracereader.
+// (or the source cannot be probed without consuming its input). See the
+// definition in tracereader.cc for why this is outside bulk_tracereader.
 bool v2_trace_declares_branch_type(const std::string& fname);
 } // namespace champsim
 

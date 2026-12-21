@@ -13,6 +13,12 @@ that added an entry and, newest first, the one that fixed it. Fixed so far:
 - B1, perfect TLBs mapping every page to physical page 0 (`fcd13089`, before this file
   existed);
 - B2, the scheduler's register check running on already-renamed instructions;
+- B3, B7 and B8, malformed input, non-seekable v2 streams and end-of-trace
+  handling. The reader rejects partial records, drains every complete record
+  once per pass, and treats pipes as single-pass sources. Use `--no-repeat`
+  with `-i` to enforce a fixed window without replay. `meta.trace_reopens.cpuN`
+  counts file reopens, including speculative read-ahead. See
+  `test/python/test_trace_integrity.py`.
 - B10, the macOS CI job failing without a diagnostic, closed by removing the macOS job
   and `upload_coveralls` from CI rather than fixed (the cause was never found).
 
@@ -33,95 +39,12 @@ Line numbers are at `81275433` unless an entry says otherwise.
 
 | ID | Bug | Severity | Status |
 |---|---|---|---|
-| [B3](#b3-empty-sub-record-or-unreadable-traces-segfault) | Empty, sub-record or unreadable traces segfault | Medium | Open |
 | [B4](#b4-a-tlb-prefetcher-deadlocks-the-walk-path) | A TLB prefetcher deadlocks the walk path | Medium | Open |
 | [B5](#b5-an-mshr-merge-of-two-virtual-addresses-strands-a-waiter) | An MSHR merge of two virtual addresses strands a waiter | Medium (latent) | Open |
 | [B6](#b6-exhausting-physical-memory-silently-aliases-pages) | Exhausting physical memory silently aliases pages | Low | Open |
-| [B7](#b7-the-v2-branch-type-probe-consumes-pipe-input) | The v2 branch-type probe consumes pipe input | Medium | Open |
-| [B8](#b8-trace-end-of-file-handling) | Trace end-of-file handling: FIFO hang, no drain, N−1 laps, `-` | Low–Medium | Open |
-| [B9](#b9-small-defects) | Small defects (no-op flag, wrong overload, dead declaration, path parsing, no CI bounds checks, a buffer missing from deadlock dumps) | Low | Open |
+| [B9](#b9-small-defects) | Small defects (no-op flag, wrong overload, dead declaration, no CI bounds checks, a buffer missing from deadlock dumps) | Low | Open |
 | [B11](#b11-v1-traces-name-partial-gpr-views-as-separate-registers) | v1 traces name partial GPR views as separate registers | Medium–High | Open |
 | [B12](#b12-the-pin-tracer-overflows-its-register-lists-and-keeps-partial-register-names) | The Pin tracer overflows its register lists and keeps partial register names | Medium | Open |
-
----
-
-## B3. Empty, sub-record or unreadable traces segfault
-
-**Status: open.** Severity: medium. Inherited from upstream ChampSim: the unchecked
-`front()` dates from `1d587e9f` (2021), and the eof and stop rules from `82f0ac64`
-and `73ee81d1`. The fix should be **inert**.
-
-**Symptom.** Exit 139 (SIGSEGV) instead of `ERROR: trace '...'`, with or without
-`-i`, for any of these:
-
-- an empty file;
-- a file shorter than one record (64 B v1, 512 B v2);
-- a *valid* empty compressed container (`.xz`, `.gz`, `.bz2`, `.zst`);
-- an unreadable uncompressed file;
-- a v2 pipe emptied by the branch-type probe ([B7](#b7-the-v2-branch-type-probe-consumes-pipe-input));
-- a process-substitution trace whose run wraps, because the reopened pipe is empty.
-
-A zero-byte `.xz`/`.gz`/`.zst`/`.bz2` *file* already fails cleanly with
-`truncated <codec> stream`, and has since `b80b2a7f`.
-
-**Root cause.** `bulk_tracereader::operator()` calls `refill()` and then
-`instr_buffer.front()` without checking that a record was read
-(`inc/tracereader.h:146-151`).
-
-- `refill()` converts only whole records (`:130-137`).
-- `eof()` is false before the first read, and stays false forever on a stream that
-  has only failbit set (`:105`). So `do_cycle` calls the reader on cycle 1
-  (`src/champsim.cc:56-57`).
-- `repeatable` reopens the source and calls the new reader unconditionally
-  (`inc/repeatable.h:39-44`).
-
-gdb puts the fault at `inc/tracereader.h:150`, called from `do_cycle`.
-
-**Reproduction.** Run the existing binary with `-- empty.champsimtrace`, and again
-with `-w 1000 -i 10000 --`; both exit 139. Other triggers:
-
-- `lzma.compress(b'')` saved as `.xz` exits 139;
-- a 10-byte or 63-byte file exits 139;
-- a `chmod 000` copy of a valid trace exits 139;
-- `-w 1000 -i 10000 -- <(cat r200.champsimtrace)` exits 139 at the first wrap.
-
-The dossier's scratch generators are in the session scratchpad and can be recreated
-from these descriptions.
-
-**Fix (recommended).**
-
-- In `refill()`, after converting records, throw a `std::runtime_error` naming the
-  trace when `instr_buffer` is still empty. That is the only state in which `front()`
-  meets an empty buffer. Keep the message helper out of line.
-- Do not reopen a non-regular source (pipe, process substitution, named FIFO) under
-  repeat. Check it with `std::filesystem::status` in `get_tracereader`; when `eof()`
-  first becomes true, throw a named error instead ("cannot repeat non-regular trace
-  X; use a regular file or reduce -w/-i"). This also removes the named-FIFO hang
-  ([B8](#b8-trace-end-of-file-handling)), and it does not affect the CI
-  `<(curl ...)` jobs, which never wrap.
-- Optionally (the user's call), reject a trailing partial record. It is dropped
-  silently today and pinned by `test/cpp/src/087-tracereader-v2.cc:48-69`. It fires
-  only for runs that read to the end, and discards the last batch's complete
-  records.
-
-**Tests to add.**
-
-- `test/cpp/src/093-tracereader-short-input.cc`: sizes {0, 1, sizeof(T)−1} for v1,
-  v2 and CloudSuite; valid empty compressed containers; an unopenable path; 1- and
-  2-record traces pinning today's behaviour.
-- `test/cpp/src/094-repeatable-reopen.cc`: a regular-file reopen that yields records
-  keeps working; a truncated reopen throws.
-- `test/python/test_trace_short_inputs.py`: every crash case above exits 1 with
-  `ERROR:` and the path, never 139.
-
-The prefixes 093 and 094 are unused.
-
-**Acceptance.**
-
-- Every exit-139 case exits 1 with a named error, in both release and fast builds.
-- Short traces that do repeat (1, 5 and 200 records at `-w 1000 -i 10000`) keep
-  byte-identical `[phase]` tables.
-- `compare_optimization.py` and `--regression` report inert.
 
 ---
 
@@ -195,61 +118,6 @@ it in the statistics document.
 
 ---
 
-## B7. The v2 branch-type probe consumes pipe input
-
-**Status: open.** Severity: medium for anyone streaming v2 traces; silent.
-
-**Root cause.** `v2_trace_declares_branch_type` opens a *second* stream on the same
-path to peek at the first record (`src/tracereader.cc:71-95`, called at `:137`). On
-a pipe or process substitution that read consumes data. strace shows
-`read(3, ..., 8191) = 8191` on `/dev/fd/63`, and every later record is misaligned by
-511 bytes.
-
-The same bytes read two ways:
-
-| Source | Instructions | Cycles |
-|---|---|---|
-| Pipe | 19,467 | 583,982 |
-| Regular file | 19,507 | 114,971 |
-
-A 5-record v2 pipe segfaults ([B3](#b3-empty-sub-record-or-unreadable-traces-segfault)).
-
-**Fix.** Skip the probe for non-regular files (`std::filesystem::is_regular_file`),
-or do the probe during the first real read with a flag held outside `repeatable`.
-`docs/handoff-v2-explicit-branch-type-traces.md:87-92` explains why not inside the
-reader.
-
----
-
-## B8. Trace end-of-file handling
-
-**Status: open.** Severity: low to medium. These are behaviours rather than crashes.
-Fixing any of them changes the results of runs that wrap or omit `-i`, so each is
-non-inert and needs its own decision.
-
-- **Named FIFO hang.** `CLI::ExistingFile` accepts a FIFO, and a run that wraps
-  blocks forever reopening it (`inc/repeatable.h:41`; wchan `wait_for_partner`). The
-  B3 non-regular-source fix removes it.
-- **No drain, and an empty ROI with exit 0.** Without `-i`, any reader's EOF ends
-  every phase at once (`src/champsim.cc:144-147`) and drops in-flight work: a
-  200-record trace retires 30. `-w 30000` on a 20,000-record trace reports
-  `Simulation complete ... instructions: 0 cycles: 1` and exits 0. This is pinned by
-  `test/cpp/src/502-phase-order.cc:81-104`. Emit a named error or warning when a
-  measured phase retires nothing or stops short because of EOF. SMT Stage 4 needs
-  defined semantics here.
-- **N−1 records per lap.** `eof()` goes true while one record is still buffered
-  (`inc/tracereader.h:105`), and `repeatable` discards it, so a lap is N−1 records
-  (N when N is a multiple of 127). Pinned by `087-tracereader-v2.cc:256-286`.
-- **Lap-message spam, and no lap count.** `*** Reached end of trace` prints once per
-  lap: 250,123 lines for a 5-record trace at 1M instructions. Laps are not recorded
-  in the statistics.
-- **`-` is rejected.** CLAUDE.md says "a `-`/process substitution stream also
-  works". `-` exits 105 (`File does not exist: -`, `src/main.cc:155`). Process
-  substitution works only until the run wraps. `/dev/stdin` redirected from a regular
-  file repeats correctly. Correct the document, or accept `-`.
-
----
-
 ## B9. Small defects
 
 **Status: open.** Severity: low.
@@ -260,10 +128,6 @@ non-inert and needs its own decision.
   of an ID match (`inc/instruction.h:73`). It is unused today, and wrong if anyone
   calls it.
 - `O3_CPU::do_sq_forward_to_lq` is declared and never defined (`inc/ooo_cpu.h:182`).
-- A one-character trace path such as `a` fails with
-  `ERROR: basic_string::substr: __pos ... > this->size()`, because
-  `get_tracereader_for_type` takes `fname.substr(size - 2)` with no length guard
-  (`src/tracereader.cc:39`).
 - `CACHE::end_phase` self-assigns its unused argument (`src/cache.cc:915`,
   `finished_cpu = finished_cpu;`).
 - No CI build checks `std::array` or `std::vector` bounds, which is how B2's

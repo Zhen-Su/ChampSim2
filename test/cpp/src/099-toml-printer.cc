@@ -470,6 +470,8 @@ TEST_CASE("The run parameters are recorded in the meta table")
   info.warmup_instructions = 50000000;
   info.simulation_instructions = 200000000;
   info.trace_version = 2;
+  info.no_repeat = true;
+  info.trace_reopens = {0, 7};
   info.command_line = "bin/champsim -w 50000000 trace.xz";
 
   const auto lines = champsim::toml_printer::format(given, false, info);
@@ -478,6 +480,9 @@ TEST_CASE("The run parameters are recorded in the meta table")
   REQUIRE_THAT(lines, Catch::Matchers::Contains(std::string{"warmup_instructions = 50000000"}));
   REQUIRE_THAT(lines, Catch::Matchers::Contains(std::string{"simulation_instructions = 200000000"}));
   REQUIRE_THAT(lines, Catch::Matchers::Contains(std::string{"trace_version = 2"}));
+  REQUIRE_THAT(lines, Catch::Matchers::Contains(std::string{"no_repeat = true"}));
+  REQUIRE_THAT(lines, Catch::Matchers::Contains(std::string{"trace_reopens.cpu0 = 0"}));
+  REQUIRE_THAT(lines, Catch::Matchers::Contains(std::string{"trace_reopens.cpu1 = 7"}));
   REQUIRE_THAT(lines, Catch::Matchers::Contains(std::string{"command_line = \"bin/champsim -w 50000000 trace.xz\""}));
 }
 

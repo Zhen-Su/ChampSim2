@@ -111,6 +111,8 @@ public:
     std::vector<std::pair<std::string, std::string>> overrides{};
     // Immutable native configuration/provenance; independent of phase counters.
     std::optional<ramulator2_config_record> ramulator2{};
+    bool no_repeat{false};
+    std::vector<uint64_t> trace_reopens{};
   };
 
   // The bytes every statistics document begins with. main() replaces an

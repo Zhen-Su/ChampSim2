@@ -61,11 +61,30 @@ void check_trailing_partial_record()
   champsim::bulk_tracereader<T, std::istringstream> reader{0, std::istringstream{bytes}};
 
   CHECK_FALSE(reader.eof());
-  const auto branch = reader();
-  CHECK(branch.ip == champsim::address{0x1000});
-  CHECK(branch.branch_target == champsim::address{0x2000});
-  CHECK(reader.eof());
-  CHECK(reader().ip == champsim::address{0x2000});
+  CHECK_THROWS_WITH(reader(), Catch::Matchers::ContainsSubstring("partial record"));
+}
+
+template <typename T>
+void check_short_inputs()
+{
+  for (auto size : {std::size_t{0}, std::size_t{1}, sizeof(T) - 1}) {
+    CAPTURE(size);
+    champsim::bulk_tracereader<T, std::istringstream> reader{0, std::istringstream{std::string(size, '\0')}};
+    CHECK_THROWS_AS(reader(), std::runtime_error);
+  }
+  for (auto count : {1u, 2u, 126u, 127u, 128u, 254u, 255u}) {
+    CAPTURE(count);
+    std::vector<T> records(count);
+    for (unsigned i = 0; i < count; ++i)
+      records[i].ip = 0x1000 + 4 * i;
+    champsim::bulk_tracereader<T, std::istringstream> reader{0, std::istringstream{serialize(records)}};
+    for (unsigned i = 0; i < count; ++i) {
+      REQUIRE_FALSE(reader.eof());
+      REQUIRE(reader().ip == champsim::address{0x1000 + 4 * i});
+    }
+    CHECK(reader.eof());
+    CHECK_THROWS_AS(reader(), std::runtime_error);
+  }
 }
 } // namespace
 
@@ -213,11 +232,18 @@ TEST_CASE("v1 and CloudSuite constructors compact sparse records and own their o
   }
 }
 
-TEST_CASE("Trailing partial records retain complete-record lookahead and EOF behavior")
+TEST_CASE("Trace readers reject incomplete trailing records")
 {
   SECTION("v1") { check_trailing_partial_record<input_instr>(); }
   SECTION("v2") { check_trailing_partial_record<input_instr_v2>(); }
   SECTION("CloudSuite") { check_trailing_partial_record<cloudsuite_instr>(); }
+}
+
+TEST_CASE("Trace readers reject empty input and deliver every complete record before EOF")
+{
+  SECTION("v1") { check_short_inputs<input_instr>(); }
+  SECTION("v2") { check_short_inputs<input_instr_v2>(); }
+  SECTION("CloudSuite") { check_short_inputs<cloudsuite_instr>(); }
 }
 
 TEST_CASE("Trace operands and targets survive multiple refill boundaries")
@@ -255,9 +281,8 @@ TEST_CASE("Trace operands and targets survive multiple refill boundaries")
   }
 
   champsim::bulk_tracereader<input_instr_v2, std::istringstream> reader{0, std::istringstream{serialize(program)}};
-  // Keep the trailing lookahead record, matching the reader's EOF contract for
-  // a partial final read. This crosses the 127- and 254-record refill boundaries.
-  for (std::size_t i = 0; i + 1 < program.size(); ++i) {
+  // Cross the 127- and 254-record boundaries, including the final lookahead.
+  for (std::size_t i = 0; i < program.size(); ++i) {
     CAPTURE(i);
     REQUIRE_FALSE(reader.eof());
     const auto actual = reader();
@@ -267,7 +292,8 @@ TEST_CASE("Trace operands and targets survive multiple refill boundaries")
     CHECK(actual.branch == expected.branch);
     CHECK(actual.is_branch == expected.is_branch);
     CHECK(actual.branch_taken == expected.branch_taken);
-    CHECK(actual.branch_target == (expected.is_branch && expected.branch_taken ? champsim::address{program.at(i + 1).ip} : champsim::address{}));
+    const bool known_target = i + 1 < program.size() && expected.is_branch && expected.branch_taken;
+    CHECK(actual.branch_target == (known_target ? champsim::address{program.at(i + 1).ip} : champsim::address{}));
     CHECK(actual.source_registers == expected.source_registers);
     CHECK(actual.destination_registers == expected.destination_registers);
     CHECK(actual.source_memory == expected.source_memory);

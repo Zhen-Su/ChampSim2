@@ -1,4 +1,5 @@
 #include <catch.hpp>
+#include <limits>
 #include <tuple>
 
 #include "environment.h"
@@ -16,6 +17,7 @@ struct phase_environment : champsim::environment {
   O3_CPU first{champsim::core_builder{}.index(0)}, second{champsim::core_builder{}.index(1)};
   std::vector<std::pair<char, long long>> operations;
   std::vector<std::tuple<char, unsigned, long long>> endings;
+  bool retire_from_input = false;
 
   struct component : champsim::operable {
     phase_environment& env;
@@ -33,8 +35,17 @@ struct phase_environment : champsim::environment {
       const auto tick = current_time.time_since_epoch().count();
       env.operations.emplace_back(id, tick);
       if (id == 'F') {
-        ++env.first.num_retired;
-        env.second.num_retired += (tick % 2 == 0);
+        if (env.retire_from_input) {
+          for (O3_CPU& core : env.cpu_view()) {
+            if (!core.input_queue.empty()) {
+              core.input_queue.pop_front();
+              ++core.num_retired;
+            }
+          }
+        } else {
+          ++env.first.num_retired;
+          env.second.num_retired += (tick % 2 == 0);
+        }
         env.first.current_time = env.second.current_time = current_time;
       }
       return 1;
@@ -78,7 +89,7 @@ TEST_CASE("Phase scheduling preserves canonical ties and completes each CPU once
   CHECK(stats.trace_names == std::vector<std::string>{"synthetic", "synthetic"});
 }
 
-TEST_CASE("A trace reaching EOF completes every remaining CPU on that tick")
+TEST_CASE("Finite traces drain admitted instructions independently")
 {
   struct finite_reader {
     unsigned remaining = 1;
@@ -90,16 +101,23 @@ TEST_CASE("A trace reaching EOF completes every remaining CPU on that tick")
     bool eof() const { return remaining == 0; }
   };
   phase_environment env;
+  env.retire_from_input = true;
   std::vector<champsim::tracereader> traces;
-  traces.emplace_back(finite_reader{});
+  traces.emplace_back(finite_reader{1}, true);
+  traces.emplace_back(finite_reader{3}, true);
   champsim::chrono::clock clock;
-  champsim::phase_info phase{"Warmup", true, 100, {0, 0}, {"finite"}};
-  champsim::do_phase(phase, env, traces, clock, {});
-
-  const std::vector<std::tuple<char, unsigned, long long>> expected_endings{{'S', 0, 1}, {'F', 0, 1}, {'M', 0, 1}, {'S', 1, 1}, {'F', 1, 1}, {'M', 1, 1}};
-  CHECK(env.endings == expected_endings);
-  CHECK(env.first.sim_instr() == 1);
-  CHECK(env.second.sim_instr() == 0);
-  CHECK(env.first.input_queue.size() == 1);
-  CHECK(env.second.input_queue.empty());
+  champsim::phase_info phase{"Simulation", false, std::numeric_limits<long long>::max(), {0, 1}, {"short", "long"}};
+  SECTION("Both traces retire their last record") {
+    champsim::do_phase(phase, env, traces, clock, {});
+    const std::vector<std::tuple<char, unsigned, long long>> expected_endings{{'S', 0, 2}, {'F', 0, 2}, {'M', 0, 2}, {'S', 1, 4}, {'F', 1, 4}, {'M', 1, 4}};
+    CHECK(env.endings == expected_endings);
+    CHECK(env.first.sim_instr() == 1);
+    CHECK(env.second.sim_instr() == 3);
+    CHECK(env.first.input_queue.empty());
+    CHECK(env.second.input_queue.empty());
+  }
+  SECTION("A fixed window cannot silently exceed the shorter trace") {
+    phase.length = 2;
+    CHECK_THROWS_WITH(champsim::do_phase(phase, env, traces, clock, {}), Catch::Matchers::ContainsSubstring("trace 'short' exhausted"));
+  }
 }

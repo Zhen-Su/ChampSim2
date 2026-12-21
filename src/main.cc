@@ -78,6 +78,7 @@ int main(int argc, char** argv) // NOLINT(bugprone-exception-escape)
   CLI::App app{"A microarchitecture simulator for research and education"};
 
   bool knob_cloudsuite{false};
+  bool no_repeat{false};
   unsigned trace_version{1};
   // Default from the configuration's heartbeat_frequency (config.sh bakes it
   // into the generated environment); --heartbeat-frequency still overrides.
@@ -100,6 +101,7 @@ int main(int argc, char** argv) // NOLINT(bugprone-exception-escape)
          "Print compiler/build provenance as JSON (standalone only)")
       ->trigger_on_parse();
   app.add_flag("-c,--cloudsuite", knob_cloudsuite, "Read all traces using the cloudsuite format");
+  app.add_flag("--no-repeat", no_repeat, "Read each trace once. Require enough records for warmup and the requested simulation window.");
 
   app.add_option_function<std::string>(
          "--config",
@@ -135,7 +137,7 @@ int main(int argc, char** argv) // NOLINT(bugprone-exception-escape)
   auto* deprec_warmup_instr_option =
       app.add_option("--warmup_instructions", warmup_instructions, "[deprecated] use --warmup-instructions instead")->excludes(warmup_instr_option);
   auto* sim_instr_option = app.add_option("-i,--simulation-instructions", simulation_instructions,
-                                          "The number of instructions in the detailed phase. If not specified, run to the end of the trace.");
+                                          "Detailed instruction count. Repeats regular files unless --no-repeat is set. Omit to run to EOF.");
   auto* deprec_sim_instr_option =
       app.add_option("--simulation_instructions", simulation_instructions, "[deprecated] use --simulation-instructions instead")->excludes(sim_instr_option);
 
@@ -152,7 +154,10 @@ int main(int argc, char** argv) // NOLINT(bugprone-exception-escape)
 
   app.add_option("--listeners", requested_listeners, "A list of the listeners to be attached to the run");
 
-  app.add_option("traces", trace_names, "The paths to the traces")->expected(NUM_CPUS)->check(CLI::ExistingFile);
+  app.add_option("traces", trace_names, "Trace paths or - for uncompressed standard input")
+      ->expected(NUM_CPUS)
+      ->transform([](std::string path) { return path == "-" ? std::string{"/dev/stdin"} : path; })
+      ->check(CLI::ExistingFile);
 
   CLI11_PARSE(app, argc, argv);
 
@@ -344,6 +349,10 @@ int main(int argc, char** argv) // NOLINT(bugprone-exception-escape)
 
   const bool warmup_given = (warmup_instr_option->count() > 0) || (deprec_warmup_instr_option->count() > 0);
   const bool simulation_given = (sim_instr_option->count() > 0) || (deprec_sim_instr_option->count() > 0);
+  if (warmup_instructions < 0 || simulation_instructions < 0) {
+    fmt::print(stderr, "ERROR: instruction counts cannot be negative\n");
+    return 1;
+  }
 
   if (deprec_warmup_instr_option->count() > 0) {
     fmt::print("WARNING: option --warmup_instructions is deprecated. Use --warmup-instructions instead.\n");
@@ -362,7 +371,7 @@ int main(int argc, char** argv) // NOLINT(bugprone-exception-escape)
   try {
     std::vector<champsim::tracereader> traces;
     std::transform(std::begin(trace_names), std::end(trace_names), std::back_inserter(traces),
-                   [knob_cloudsuite, trace_version, repeat = simulation_given, i = uint8_t(0)](auto name) mutable {
+                   [knob_cloudsuite, trace_version, repeat = simulation_given && !no_repeat, i = uint8_t(0)](auto name) mutable {
                      return get_tracereader(name, i++, knob_cloudsuite, repeat, trace_version);
                    });
 
@@ -415,6 +424,9 @@ int main(int argc, char** argv) // NOLINT(bugprone-exception-escape)
     run.warmup_instructions = warmup_instructions;
     run.simulation_instructions = simulation_instructions;
     run.trace_version = static_cast<int>(trace_version);
+    run.no_repeat = no_repeat;
+    for (const auto& reader : traces)
+      run.trace_reopens.push_back(reader.reopens());
     // argv joined verbatim. The shell has already expanded process substitution,
     // globs and quotes by now, so a re-runnable command line cannot be honestly
     // reconstructed; recording what this process actually received is the only

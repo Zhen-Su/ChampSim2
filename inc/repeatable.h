@@ -31,13 +31,15 @@ struct repeatable {
   static_assert(std::is_move_assignable_v<T>);
   std::tuple<Args...> args_;
   T intern_{std::apply([](auto... x) { return T{x...}; }, args_)};
+  uint64_t reopens_ = 0;
   explicit repeatable(Args... args) : args_(args...) {}
 
   auto operator()()
   {
     // Reopen trace if we've reached the end of the file
     if (intern_.eof()) {
-      fmt::print("*** Reached end of trace: {}\n", args_);
+      if (++reopens_ == 1)
+        fmt::print("*** Reached end of trace: {}. Reopening for lookahead or replay. Use --no-repeat for a single pass.\n", args_);
       intern_ = T{std::apply([](auto... x) { return T{x...}; }, args_)};
     }
 
@@ -45,6 +47,7 @@ struct repeatable {
   }
 
   [[nodiscard]] bool eof() const { return false; }
+  [[nodiscard]] uint64_t reopens() const { return reopens_; }
 };
 } // namespace champsim
 

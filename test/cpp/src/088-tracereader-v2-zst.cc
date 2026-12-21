@@ -119,6 +119,27 @@ TEST_CASE("get_tracereader reports a missing compressed v2 input")
                       Catch::Matchers::ContainsSubstring("missing.champsim2.zst") && Catch::Matchers::ContainsSubstring("input read failed"));
 }
 
+TEST_CASE("A repeating reader delivers the final lookahead, then checks every reopen")
+{
+  const std::string path{"champsim-test-reopens.champsim2"};
+  auto program = sample_program();
+  program.resize(2);
+  {
+    std::ofstream out{path, std::ios::binary};
+    out << raw_bytes(program);
+  }
+
+  auto reader = get_tracereader(path, 0, false, true, 2);
+  for (unsigned lap = 0; lap < 3; ++lap) {
+    CHECK(reader().ip == champsim::address{program[0].ip});
+    CHECK(reader().ip == champsim::address{program[1].ip});
+    CHECK(reader.reopens() == lap);
+  }
+  std::ofstream{path, std::ios::trunc}.close();
+  CHECK_THROWS_WITH(reader(), Catch::Matchers::ContainsSubstring(path) && Catch::Matchers::ContainsSubstring("empty input"));
+  std::remove(path.c_str());
+}
+
 TEST_CASE("get_tracereader still defaults to the v1 record format")
 {
   const std::string path{"champsim-test-v1.champsimtrace.zst"};

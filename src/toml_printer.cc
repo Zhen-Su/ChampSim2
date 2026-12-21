@@ -488,11 +488,14 @@ std::vector<std::string> champsim::toml_printer::format(std::vector<phase_stats>
               {"warmup_instructions", fmt::format("{}", info.warmup_instructions)},
               {"simulation_instructions", fmt::format("{}", info.simulation_instructions)},
               {"trace_version", fmt::format("{}", info.trace_version)},
+              {"no_repeat", info.no_repeat ? "true" : "false"},
               {"command_line", quote(info.command_line)},
               {"config_files", quote(info.config_files)}});
   if (native) {
     lines.emplace_back("dram_model = \"ramulator2\"");
   }
+  for (std::size_t i = 0; i < info.trace_reopens.size(); ++i)
+    lines.emplace_back(fmt::format("trace_reopens.cpu{} = {}", i, info.trace_reopens.at(i)));
   if (info.ramulator2) {
     const auto& record = *info.ramulator2;
     emit_table(lines, "meta.ramulator2",

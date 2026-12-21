@@ -16,6 +16,7 @@
 
 #include "tracereader.h"
 
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -29,30 +30,32 @@ uint64_t tracereader::instr_unique_id = 0; // NOLINT(cppcoreguidelines-avoid-non
 
 ooo_model_instr apply_branch_target(ooo_model_instr branch, const ooo_model_instr& target)
 {
-  branch.branch_target = (branch.is_branch && branch.branch_taken) ? target.ip : champsim::address{};
+  if (!branch.arm_fixed_target)
+    branch.branch_target = (branch.is_branch && branch.branch_taken) ? target.ip : champsim::address{};
   return branch;
 }
 
-template <template <class, class> typename R, typename T>
-champsim::tracereader get_tracereader_for_type(std::string fname, uint8_t cpu)
+template <typename T, typename Stream>
+champsim::tracereader make_reader(const std::string& fname, uint8_t cpu, bool repeat)
 {
-  if (bool is_gzip_compressed = (fname.substr(std::size(fname) - 2) == "gz"); is_gzip_compressed) {
-    return champsim::tracereader{R<T, champsim::inf_istream<champsim::decomp_tags::gzip_tag_t<>>>(cpu, fname)};
-  }
+  using reader = bulk_tracereader<T, Stream>;
+  if (repeat)
+    return champsim::tracereader{repeatable<reader, uint8_t, std::string>{cpu, fname}};
+  return champsim::tracereader{reader{cpu, fname}, true};
+}
 
-  if (bool is_lzma_compressed = (fname.substr(std::size(fname) - 2) == "xz"); is_lzma_compressed) {
-    return champsim::tracereader{R<T, champsim::inf_istream<champsim::decomp_tags::lzma_tag_t<>>>(cpu, fname)};
-  }
-
-  if (bool is_bzip2_compressed = (fname.substr(std::size(fname) - 3) == "bz2"); is_bzip2_compressed) {
-    return champsim::tracereader{R<T, champsim::inf_istream<champsim::decomp_tags::bzip2_tag_t>>(cpu, fname)};
-  }
-
-  if (bool is_zstd_compressed = (fname.substr(std::size(fname) - 3) == "zst"); is_zstd_compressed) {
-    return champsim::tracereader{R<T, champsim::inf_istream<champsim::decomp_tags::zstd_tag_t>>(cpu, fname)};
-  }
-
-  return champsim::tracereader{R<T, std::ifstream>(cpu, fname)};
+template <typename T>
+champsim::tracereader get_tracereader_for_type(const std::string& fname, uint8_t cpu, bool repeat)
+{
+  if (fname.size() >= 2 && fname.substr(fname.size() - 2) == "gz")
+    return make_reader<T, inf_istream<decomp_tags::gzip_tag_t<>>>(fname, cpu, repeat);
+  if (fname.size() >= 2 && fname.substr(fname.size() - 2) == "xz")
+    return make_reader<T, inf_istream<decomp_tags::lzma_tag_t<>>>(fname, cpu, repeat);
+  if (fname.size() >= 3 && fname.substr(fname.size() - 3) == "bz2")
+    return make_reader<T, inf_istream<decomp_tags::bzip2_tag_t>>(fname, cpu, repeat);
+  if (fname.size() >= 3 && fname.substr(fname.size() - 3) == "zst")
+    return make_reader<T, inf_istream<decomp_tags::zstd_tag_t>>(fname, cpu, repeat);
+  return make_reader<T, std::ifstream>(fname, cpu, repeat);
 }
 
 // Read the first record of a v2 trace and report whether it declares an explicit
@@ -61,7 +64,7 @@ champsim::tracereader get_tracereader_for_type(std::string fname, uint8_t cpu)
 // Deliberately NOT done inside bulk_tracereader: champsim::repeatable
 // reconstructs that object every time the trace wraps around (repeatable.h:41),
 // which re-arms any per-object one-shot. Since main.cc enables repeat whenever
-// -i/--simulation-instructions is given -- i.e. on every production run -- a
+// -i/--simulation-instructions is given without --no-repeat on regular files, a
 // per-object flag re-emits the banner once per lap, hundreds of times. This
 // runs from get_tracereader(), which is called exactly once per trace file.
 //
@@ -70,6 +73,13 @@ champsim::tracereader get_tracereader_for_type(std::string fname, uint8_t cpu)
 // second confusing banner would not help.
 bool v2_trace_declares_branch_type(const std::string& fname)
 {
+  // A probe would consume the first part of a FIFO or process substitution.
+  // Leave such paths entirely to the simulation reader, including its first read.
+  std::error_code ec;
+  const auto status = std::filesystem::status(fname, ec);
+  if (std::filesystem::exists(status) && !std::filesystem::is_regular_file(status))
+    return true;
+
   auto probe = [](auto stream) {
     input_instr_v2 first{};
     stream.read(reinterpret_cast<char*>(&first), sizeof(first)); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
@@ -95,9 +105,6 @@ bool v2_trace_declares_branch_type(const std::string& fname)
 }
 } // namespace champsim
 
-template <typename T, typename S>
-using repeatable_reader_t = champsim::repeatable<champsim::bulk_tracereader<T, S>, uint8_t, std::string>;
-
 champsim::tracereader get_tracereader(const std::string& fname, uint8_t cpu, bool is_cloudsuite, bool repeat, unsigned trace_version)
 {
   // The trace format is headerless and unversioned, so reading a v2 file as v1
@@ -121,6 +128,9 @@ champsim::tracereader get_tracereader(const std::string& fname, uint8_t cpu, boo
     throw std::invalid_argument{"Trace '" + fname + "' is named as a v1 trace but --trace-version is 2"};
   }
 
+  // A second open on a FIFO can block forever waiting for another writer.
+  std::error_code ec;
+  repeat = repeat && std::filesystem::is_regular_file(fname, ec);
   if (trace_version == 2) {
     // There is no v2 cloudsuite record; reading one format as the other would
     // produce plausible-looking garbage rather than an error, so refuse.
@@ -146,28 +156,14 @@ champsim::tracereader get_tracereader(const std::string& fname, uint8_t cpu, boo
                  fname);
     }
 
-    if (repeat) {
-      return champsim::get_tracereader_for_type<repeatable_reader_t, input_instr_v2>(fname, cpu);
-    }
-
-    return champsim::get_tracereader_for_type<champsim::bulk_tracereader, input_instr_v2>(fname, cpu);
+    return champsim::get_tracereader_for_type<input_instr_v2>(fname, cpu, repeat);
   }
 
   if (trace_version != 1) {
     throw std::invalid_argument{"Unknown trace version (expected 1 or 2)"};
   }
 
-  if (is_cloudsuite && repeat) {
-    return champsim::get_tracereader_for_type<repeatable_reader_t, cloudsuite_instr>(fname, cpu);
-  }
-
-  if (is_cloudsuite && !repeat) {
-    return champsim::get_tracereader_for_type<champsim::bulk_tracereader, cloudsuite_instr>(fname, cpu);
-  }
-
-  if (!is_cloudsuite && repeat) {
-    return champsim::get_tracereader_for_type<repeatable_reader_t, input_instr>(fname, cpu);
-  }
-
-  return champsim::get_tracereader_for_type<champsim::bulk_tracereader, input_instr>(fname, cpu);
+  if (is_cloudsuite)
+    return champsim::get_tracereader_for_type<cloudsuite_instr>(fname, cpu, repeat);
+  return champsim::get_tracereader_for_type<input_instr>(fname, cpu, repeat);
 }
