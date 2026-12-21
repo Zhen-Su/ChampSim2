@@ -15,6 +15,7 @@
  *   --asid-map PATH  Map zero-based raw instruction indices to 16-bit ASIDs
  *   --page-map PATH  Static ASID VA PA SIZE ranges for this chunk
  *   --page-size N    4096, 16384 or 65536
+ *   --compression-level N  Output zstd level, 1 to 19 (default 19)
  *
  * If output is not specified, it is derived from input by replacing
  * .raw.zst with .champsim2.zst
@@ -105,7 +106,7 @@ enum {
 #define CS_BRANCH_NOT_BRANCH    7
 
 /* Compression */
-#define ZSTD_COMP_LEVEL 19 /* high compression, decompression speed unaffected */
+#define DEFAULT_COMPRESSION_LEVEL 19
 
 /* Buffer sizes */
 #define READER_COMP_BUF_SIZE   (4 * 1024 * 1024)
@@ -328,7 +329,7 @@ static bool writer_close(TraceWriter *w)
   return ok;
 }
 
-static TraceWriter *writer_open(char *temp_path)
+static TraceWriter *writer_open(char *temp_path, int compression_level)
 {
   TraceWriter *w = calloc(1, sizeof(TraceWriter));
   if (!w) return NULL;
@@ -336,8 +337,12 @@ static TraceWriter *writer_open(char *temp_path)
   w->cctx = ZSTD_createCCtx();
   if (!w->cctx) { free(w); errno = ENOMEM; return NULL; }
 
-  ZSTD_CCtx_setParameter(w->cctx, ZSTD_c_compressionLevel, ZSTD_COMP_LEVEL);
-  ZSTD_CCtx_setParameter(w->cctx, ZSTD_c_checksumFlag, 1);
+  if (ZSTD_isError(ZSTD_CCtx_setParameter(w->cctx, ZSTD_c_compressionLevel, compression_level)) ||
+      ZSTD_isError(ZSTD_CCtx_setParameter(w->cctx, ZSTD_c_checksumFlag, 1))) {
+    writer_close(w);
+    errno = EINVAL;
+    return NULL;
+  }
 
   w->in_buf_size = WRITER_BUF_SIZE;
   w->in_buf      = malloc(w->in_buf_size);
@@ -501,12 +506,14 @@ int main(int argc, char **argv)
 {
   bool     verbose   = false;
   uint64_t max_insns = 0;
+  int compression_level = DEFAULT_COMPRESSION_LEVEL;
   const char *asid_path = NULL, *page_path = NULL;
   GuestMap pages = {.page_size = 4096};
   static const struct option options[] = {
     {"asid-map", required_argument, NULL, 'a'},
     {"page-map", required_argument, NULL, 'p'},
     {"page-size", required_argument, NULL, 's'},
+    {"compression-level", required_argument, NULL, 'c'},
     {NULL, 0, NULL, 0},
   };
 
@@ -516,6 +523,17 @@ int main(int argc, char **argv)
     case 'v': verbose = true; break;
     case 'a': asid_path = optarg; break;
     case 'p': page_path = optarg; break;
+    case 'c': {
+      char *end;
+      errno = 0;
+      long level = strtol(optarg, &end, 10);
+      if (errno || optarg[0] < '0' || optarg[0] > '9' || *end || level < 1 || level > 19) {
+        fprintf(stderr, "ERROR: --compression-level expects an integer from 1 to 19\n");
+        return 1;
+      }
+      compression_level = (int)level;
+      break;
+    }
     case 's':
       if (strcmp(optarg, "4096") && strcmp(optarg, "16384") && strcmp(optarg, "65536")) {
         fprintf(stderr, "ERROR: --page-size expects 4096, 16384 or 65536\n");
@@ -534,14 +552,16 @@ int main(int argc, char **argv)
       break;
     }
     default:
-      fprintf(stderr, "Usage: %s [-v] [-n COUNT] [--asid-map PATH] [--page-map PATH] [--page-size N] <input.raw.zst> [output.champsim2.zst]\n",
+      fprintf(stderr, "Usage: %s [-v] [-n COUNT] [--asid-map PATH] [--page-map PATH] [--page-size N] "
+                      "[--compression-level 1..19] <input.raw.zst> [output.champsim2.zst]\n",
               argv[0]);
       return 1;
     }
   }
 
   if (optind >= argc || argc - optind > 2) {
-    fprintf(stderr, "Usage: %s [-v] [-n COUNT] [--asid-map PATH] [--page-map PATH] [--page-size N] <input.raw.zst> [output.champsim2.zst]\n",
+    fprintf(stderr, "Usage: %s [-v] [-n COUNT] [--asid-map PATH] [--page-map PATH] [--page-size N] "
+                    "[--compression-level 1..19] <input.raw.zst> [output.champsim2.zst]\n",
             argv[0]);
     return 1;
   }
@@ -634,11 +654,11 @@ int main(int argc, char **argv)
   printf("Format:  v%u, vCPU %u, arch aarch64, PA %s\n",
          version, vcpu_id,
          file_has_pa ? "captured" : "absent");
-  printf("Compression level: %d\n", ZSTD_COMP_LEVEL);
+  printf("Compression level: %d\n", compression_level);
   printf("\n");
 
   /* Open output */
-  TraceWriter *writer = writer_open(temp_path);
+  TraceWriter *writer = writer_open(temp_path, compression_level);
   if (!writer) {
     perror(output_file);
     reader_close(reader);
@@ -1049,7 +1069,7 @@ done:
   printf("  Type SIMD:            %" PRIu64 "\n", stats.type_simd);
   printf("\n");
   printf("Output size:  %.2f MB (compressed, level %d)\n",
-         compressed_size / (1024.0 * 1024.0), ZSTD_COMP_LEVEL);
+         compressed_size / (1024.0 * 1024.0), compression_level);
   printf("Uncompressed: %.2f MB (%zu bytes/instr x %" PRIu64 " instrs)\n",
          (double)(emitted * sizeof(input_instr_v2)) / (1024.0 * 1024.0),
          sizeof(input_instr_v2), emitted);

@@ -28,6 +28,24 @@ RAW = (HEADER
 
 
 class Conversion(unittest.TestCase):
+    def test_compression_levels_preserve_trace_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "in.raw", Path(tmp) / "out.zst"
+            src.write_bytes(RAW)
+            images = []
+            for level in (None, 1, 3, 19):
+                args = [] if level is None else ["--compression-level", str(level)]
+                result = subprocess.run([CONVERT, *args, src, dst], check=True, capture_output=True, text=True)
+                self.assertIn(f"Compression level: {level or 19}\n", result.stdout)
+                images.append(subprocess.check_output(["zstd", "-dc", dst]))
+            self.assertEqual(len(set(images)), 1)
+            for bad in ("0", "-1", "20", "3x", "1.5", "9999999999999999999999"):
+                dst.write_bytes(b"keep")
+                result = subprocess.run([CONVERT, "--compression-level", bad, src, dst], capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"--compression-level", result.stderr)
+                self.assertEqual(dst.read_bytes(), b"keep")
+
     def test_champsim_layout(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "v0.raw.zst"

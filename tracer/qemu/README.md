@@ -194,10 +194,15 @@ tracer/qemu/converter/raw2champsim "$out/trace_vcpu0.raw.zst"
 bin/champsim --trace-version 2 -w 1000 -i 10000 -- "$out/trace_vcpu0.champsim2.zst"
 ```
 
-`raw2champsim [-v] [-n COUNT] [--asid-map PATH] [--page-map PATH] [--page-size BYTES] input.raw.zst [output.champsim2.zst]`
+`raw2champsim [-v] [-n COUNT] [--compression-level N] [--asid-map PATH] [--page-map PATH] [--page-size BYTES] input.raw.zst [output.champsim2.zst]`
 also accepts uncompressed `.raw` files. Use `-n` for a prefix or `-v` for
 more frequent progress. A successful conversion replaces an existing
 regular output file. Failed conversions leave that file intact.
+
+Both `raw2champsim` and `convert_run.py` accept `--compression-level N`
+from 1 to 19. The default remains 19. For faster conversion of large traces,
+try `--compression-level 3`. Lower levels may increase output size. The
+decompressed records stay identical.
 
 ### Convert a capture directory
 

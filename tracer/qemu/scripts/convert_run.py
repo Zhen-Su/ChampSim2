@@ -134,6 +134,8 @@ def convert(segment, output, options, asids):
     src = segment.raw
     dst = output / f"{segment.base}.champsim2.zst"
     command = [options.converter]
+    if options.compression_level is not None:
+        command += ["--compression-level", str(options.compression_level)]
     if asids:
         sidecar = src.parent / f"{segment.base}.asid"
         command += ["--asid-map", sidecar]
@@ -172,7 +174,7 @@ def convert(segment, output, options, asids):
                 unresolved_branches=counter("Unresolved branches"), saved_targets=counter("Saved targets"),
                 mapped_instructions=counter("Mapped instructions"), mapped_data=counter("Mapped data"),
                 mapped_second_pages=counter("Mapped second pages"), output=dst.name, output_bytes=dst.stat().st_size,
-                output_sha256=sha256(dst), log=log.name,
+                output_sha256=sha256(dst), compression_level=counter("Compression level"), log=log.name,
                 asid_map=sidecar.name if asids else None, asid_sha256=sha256(sidecar) if asids else None)
 
 
@@ -230,6 +232,8 @@ def main():
     parser.add_argument("--require-asid", action="store_true", help="require a map for every file")
     parser.add_argument("--page-map", type=Path, help="static address map shared by this capture")
     parser.add_argument("--page-size", type=int, choices=[4096, 16384, 65536])
+    parser.add_argument("--compression-level", type=int, choices=range(1, 20), metavar="N",
+                        help="zstd level for each output trace, 1 to 19 (default 19)")
     parser.add_argument("--allow-decode-failures", action="store_true")
     args = parser.parse_args()
     args.converter = args.converter.resolve()

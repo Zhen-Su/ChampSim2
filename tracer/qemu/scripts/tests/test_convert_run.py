@@ -59,6 +59,13 @@ class BatchConversion(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads((self.dst / "manifest.json").read_text())
 
+    def test_compression_level_is_forwarded_to_every_chunk(self):
+        self.manifest()
+        self.summary(count=4)
+        self.convert("--compression-level", "20", failure="--compression-level")
+        records = self.convert("--compression-level", "3")["segments"]
+        self.assertEqual([s["compression_level"] for s in records], [3, 3])
+
     def test_single_and_multi_cpu_capture(self):
         for cpu in (0, 1):
             self.segment(cpu)
@@ -69,6 +76,7 @@ class BatchConversion(unittest.TestCase):
         records = self.convert()["segments"]
         self.assertEqual([s["vcpu"] for s in records], [0, 1])
         for entry in records:
+            self.assertEqual(entry["compression_level"], 19)
             blob = (self.dst / entry["output"]).read_bytes()
             self.assertEqual(hashlib.sha256(blob).hexdigest(), entry["output_sha256"])
             self.assertEqual(entry["written_records"], 2)
