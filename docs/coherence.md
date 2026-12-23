@@ -67,6 +67,7 @@ flowchart TD
 | `coherence.enabled` | `false` | 开启后输出全局一致性统计 |
 | `coherence.store_merge_limit` | 1，禁止合并 | 每个待处理写请求可代表的普通写总数，包含第一笔。鲲鹏配置为 64 |
 | `coherence.snoop_interlock` | `false` | 等待当前针对本核副本的失效确认再转发同一行的数据。鲲鹏配置为 `true` |
+| `coherence.remote_forward_recovery_ns` | 0 | 只有转发遇到尚未完成的跨节点失效才增加恢复时间。鲲鹏配置取 20 ns，计入 `forward_wait_ps`，不增加链路占用或延长目录事务 |
 | `coherence.handoff_ns` | 空字符串，每个节点对按 50 ns 估计 | 以分号分行、逗号分列。行为发起核节点，列为对端节点，每项 0 至 1,000,000 ns，可非对称 |
 | `coherence.bandwidth_mbps` | 0，忽略传输序列化和链路排队 | 十进制 MB/s，正数启用限速。与 `numa.bandwidth_mbps` 独立 |
 

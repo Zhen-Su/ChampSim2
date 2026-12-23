@@ -11,7 +11,8 @@
 champsim::coherence_config::coherence_config(const runtime_config& cfg, std::size_t cpu_count)
     : enabled(cfg.value<bool>("coherence.enabled", false)), bandwidth_mbps(cfg.value<uint32_t>("coherence.bandwidth_mbps", 0)),
       store_merge_limit(cfg.positive_value<uint32_t>("coherence.store_merge_limit", 1)),
-      snoop_interlock(cfg.value<bool>("coherence.snoop_interlock", false))
+      snoop_interlock(cfg.value<bool>("coherence.snoop_interlock", false)),
+      remote_forward_recovery_ns(cfg.value<uint32_t>("coherence.remote_forward_recovery_ns", 0))
 {
   std::size_t nodes = 1;
   if (cfg.value<bool>("numa.enabled", false)) {

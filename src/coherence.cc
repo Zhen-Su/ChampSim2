@@ -92,6 +92,8 @@ auto coherence_directory::max_transport_delay() const -> duration
   uint64_t worst_ns = 0;
   for (const auto& row : config.handoff_ns)
     worst_ns = std::max(worst_ns, *std::max_element(row.begin(), row.end()));
+  if (config.snoop_interlock && config.handoff_ns.size() > 1)
+    worst_ns += config.remote_forward_recovery_ns;
   return chrono::nanoseconds{worst_ns} + (serialization(control_size) + serialization(control_size + defs::block_size)) * (config.cpu_to_node.size() - 1);
 }
 
@@ -188,9 +190,14 @@ auto coherence_directory::forward_ready(address pa, std::size_t cpu, time_point 
   if (config.snoop_interlock && it != lines.end()) {
     const auto& line = it->second;
     if (line.invalidating_until > earliest && line.owner && line.owner != cpu && line.present(cpu)) {
+      // A conflicting remote snoop may also delay restarting the local
+      // forwarding path. Do not extend directory occupancy or link service.
+      auto ready = line.invalidating_until;
+      if (config.cpu_to_node.at(*line.owner) != config.cpu_to_node.at(cpu))
+        ready += chrono::nanoseconds{config.remote_forward_recovery_ns};
       ++stats.interlocked_forwards;
-      stats.forward_wait_ps += (line.invalidating_until - earliest).count();
-      return line.invalidating_until;
+      stats.forward_wait_ps += (ready - earliest).count();
+      return ready;
     }
   }
   return earliest;

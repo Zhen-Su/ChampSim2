@@ -6,6 +6,8 @@ enabled = true
 # overwrites. The limit matches the profile's 64-entry L1D write queue.
 store_merge_limit = 64
 snoop_interlock = true
+# Effective restart cost only for a forwarding collision across nodes.
+remote_forward_recovery_ns = 20
 handoff_ns = "52,198,375,390;198,52,425,475;375,425,49,198;390,475,198,50"
 # The probe does not measure saturated bandwidth. Use a separate sweep.
 bandwidth_mbps = 0

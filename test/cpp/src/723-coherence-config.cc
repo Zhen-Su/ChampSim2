@@ -13,6 +13,7 @@ TEST_CASE("Coherence is optional and defaults to a single shared domain", "[cohe
   CHECK(defaults.bandwidth_mbps == 0);
   CHECK(defaults.store_merge_limit == 1);
   CHECK_FALSE(defaults.snoop_interlock);
+  CHECK(defaults.remote_forward_recovery_ns == 0);
   REQUIRE(defaults.handoff_ns.size() == 1);
   CHECK(defaults.handoff_ns.at(0).at(0) == 50);
 
@@ -43,9 +44,11 @@ TEST_CASE("Coherence uses NUMA placement but models independent directed handoff
 
   cfg.set("coherence.handoff_ns=17, 30; 49, 0");
   cfg.set("coherence.bandwidth_mbps=24000");
+  cfg.set("coherence.remote_forward_recovery_ns=20");
   const champsim::coherence_config directed{cfg, 3};
   CHECK((directed.handoff_ns == std::vector<std::vector<uint64_t>>{{17, 30}, {49, 0}}));
   CHECK(directed.bandwidth_mbps == 24000);
+  CHECK(directed.remote_forward_recovery_ns == 20);
   CHECK(cfg.unconsulted_keys().empty());
 }
 
@@ -66,7 +69,8 @@ TEST_CASE("Coherence rejects malformed and out-of-range configuration", "[cohere
   const auto invalid =
       GENERATE("enabled=1", "bandwidth_mbps=-1", "bandwidth_mbps=4294967296", "handoff_ns=3", "handoff_ns=1,2;3", "handoff_ns=1,2;3,4;", "handoff_ns=1,2;3,4,5",
                "handoff_ns=1,2;-3,4", "handoff_ns=0,1;1,1000001", "handoff_ns=1,2;3, ", "handoff_ns=1,2;3,4x", "handoff_ns=0,18446744073709551616;1,0",
-               "store_merge_limit=0", "store_merge_limit=4294967296", "snoop_interlock=1");
+               "store_merge_limit=0", "store_merge_limit=4294967296", "snoop_interlock=1", "remote_forward_recovery_ns=-1",
+               "remote_forward_recovery_ns=4294967296");
   CAPTURE(invalid);
   champsim::runtime_config cfg;
   cfg.set("numa.enabled=true");

@@ -17,6 +17,7 @@ struct coherence_config {
   uint64_t bandwidth_mbps;
   uint32_t store_merge_limit;
   bool snoop_interlock;
+  uint32_t remote_forward_recovery_ns;
 
   coherence_config(const runtime_config& cfg, std::size_t cpu_count);
 };

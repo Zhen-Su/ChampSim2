@@ -155,6 +155,28 @@ TEST_CASE("A snoop interlock holds only a displaced copy until acknowledgement",
   CHECK(dir.forward_ready(line_a, 0, early) == early);
 }
 
+TEST_CASE("Recovery only delays a forwarding collision with an outstanding remote invalidation", "[coherence]")
+{
+  const bool remote = GENERATE(true, false);
+  champsim::runtime_config cfg;
+  cfg.set("coherence.enabled=true");
+  cfg.set("numa.enabled=true");
+  cfg.set("numa.cpu_to_node=0,1,0");
+  cfg.set("coherence.snoop_interlock=true");
+  cfg.set("coherence.remote_forward_recovery_ns=20");
+  champsim::coherence_directory dir{champsim::coherence_config{cfg, 3}};
+  store(dir, line_a);
+  coherence_request req;
+  REQUIRE_FALSE(dir.ready(req, line_a, remote ? 1 : 2, true, 8, {}, false));
+  REQUIRE(req.time == time_point{picoseconds{50000}});
+  const auto restart = req.time + picoseconds{remote ? 20000 : 0};
+  CHECK(dir.forward_ready(line_a, 0, {}) == restart);
+  CHECK(dir.forward_ready(line_a, 0, req.time) == req.time);
+  CHECK(dir.statistics().forward_wait_ps == restart.time_since_epoch().count());
+  CHECK(dir.statistics().service_ps == 50000);
+  CHECK(dir.max_transport_delay() >= restart.time_since_epoch());
+}
+
 TEST_CASE("Optional phase coherence statistics agree in all output formats", "[coherence]")
 {
   const bool enabled = GENERATE(false, true);
