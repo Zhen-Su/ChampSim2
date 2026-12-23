@@ -73,6 +73,7 @@ class ParallelTests(unittest.TestCase):
             cc += ['-DCHAMPSIM_ROI_H', '-DCHAMPSIM_ROI_BEGIN()=__asm__ volatile("" ::: "memory")',
                    '-DCHAMPSIM_ROI_END()=__asm__ volatile("" ::: "memory")']
         subprocess.run([*cc, SOURCE, '-o', cls.binary], check=True, timeout=30)
+        cls.cc = cc
 
     def run_probe(self, work, cpus, samples=1, kib=12, steps=271, expected_error=None):
         cmd = [self.binary, 'guest', work, ','.join(map(str, cpus)),
@@ -124,6 +125,66 @@ class ParallelTests(unittest.TestCase):
         self.run_probe('mix', self.cpus[:1], steps=0, expected_error='out of range')
         self.run_probe('chase', self.cpus[:1], kib=131073, expected_error='out of range')
         self.run_probe('other', self.cpus[:1], expected_error='invalid workload')
+
+    def test_ll_calibration_counters(self):
+        # Exercise counters() and report() without requiring PMU permissions
+        # or host support for either cache event.
+        harness = r'''
+#define main workload_main
+#define syscall fake_syscall
+#include "parallel.c"
+#undef main
+#undef syscall
+#include <stdarg.h>
+
+static int opened, missing;
+long fake_syscall(long nr, ...)
+{
+  const uint64_t configs[] = {PERF_COUNT_HW_CPU_CYCLES, PERF_COUNT_HW_INSTRUCTIONS,
+                              PERF_COUNT_HW_CACHE_MISSES, PERF_COUNT_HW_CACHE_LL |
+                              (PERF_COUNT_HW_CACHE_OP_READ << 8) | (PERF_COUNT_HW_CACHE_RESULT_MISS << 16)};
+  va_list ap;
+  va_start(ap, nr);
+  const struct perf_event_attr *attr = va_arg(ap, struct perf_event_attr *);
+  int pid = va_arg(ap, int), cpu = va_arg(ap, int), group = va_arg(ap, int);
+  va_end(ap);
+  int i = opened++;
+  if (nr != SYS_perf_event_open || pid != 0 || cpu != -1 || group != (i ? 10 : -1) || i >= 4 ||
+      attr->type != (i == 3 ? PERF_TYPE_HW_CACHE : PERF_TYPE_HARDWARE) || attr->config != configs[i])
+    fail("unexpected PMU event");
+  if (i == missing) {
+    errno = ENOENT;
+    return -1;
+  }
+  return 10 + i;
+}
+
+int main(int argc, char **argv)
+{
+  missing = argc > 1 ? atoi(argv[1]) : -1;
+  workers = samples = 1;
+  counters(&team[0]);
+  if (opened != 4)
+    fail("missing PMU event");
+  team[0].runs[0].events[5] = 13;
+  team[0].runs[0].events[6] = 0;
+  report();
+  return 0;
+}
+'''
+        probe = self.binary.with_name('probe-ll')
+        subprocess.run([*self.cc, '-DCHAMPSIM_PMU_LL', '-I', SOURCE.parent, '-x', 'c', '-', '-o', probe],
+                       input=harness, text=True, check=True, timeout=30)
+        result = subprocess.run([probe], capture_output=True, text=True, check=True, timeout=10)
+        row, = csv.DictReader(result.stdout.splitlines())
+        self.assertEqual(list(row)[12:14], ['cache_misses', 'll_read_misses'])
+        self.assertEqual((row['cache_misses'], row['ll_read_misses']), ('13', '0'))
+        for i, column in [(2, 'cache_misses'), (3, 'll_read_misses')]:
+            with self.subTest(missing=column):
+                result = subprocess.run([probe, str(i)], capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(column, result.stderr)
+                self.assertEqual(result.stdout, '')
 
 
 if __name__ == '__main__':

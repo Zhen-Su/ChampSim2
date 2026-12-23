@@ -5,6 +5,7 @@ import csv
 import json
 from pathlib import Path
 import re
+import shutil
 from statistics import median
 import subprocess
 import sys
@@ -90,9 +91,21 @@ def error(value, base):
     return round(100 * (value / base - 1), 4)
 
 
-def check_run(doc, cmd, traces, mapping, home):
+def repeated_trace(source, out, passes):
+    # ChampSim reads concatenated zstd frames as a single stream. Keep the
+    # replay input beside stats.toml so its command line remains reproducible.
+    target = out / source.name
+    with source.open('rb') as src, target.open('xb') as dst:
+        check(src.read(4) == b'\x28\xb5\x2f\xfd', f'expected a zstd frame in {source}')
+        for _ in range(passes + 1):
+            src.seek(0)
+            shutil.copyfileobj(src, dst)
+    return target
+
+
+def check_run(doc, cmd, traces, mapping, home, warmup=0):
     m, cfg = doc['meta'], doc['config']
-    check(m['num_cpus'] == len(traces) and m['no_repeat'] and m['warmup_instructions'] == 0
+    check(m['num_cpus'] == len(traces) and m['no_repeat'] and m['warmup_instructions'] == warmup
           and m['trace_version'] == 2, 'unexpected simulation window')
     check(m['command_line'] == ' '.join(map(str, cmd)), 'different simulation command')
     check(doc['phase']['simulation']['trace'] == {f'cpu{i}': str(t) for i, t in enumerate(traces)},
@@ -102,6 +115,26 @@ def check_run(doc, cmd, traces, mapping, home):
           and numa['fixed_node'] == home, 'unexpected NUMA placement')
     check(cfg['vmem']['pte_page_size'] == 4096, 'unexpected simulated page size')
     check(len(traces) == 1 or cfg['coherence']['enabled'], 'expected coherence timing on multiple cores')
+
+
+def check_windows(doc, log, counts, warmup):
+    # stats.toml records the requested warmup. The completion lines report
+    # what each core actually retired before switching to the measured phase.
+    expected = {f'cpu{i}' for i in range(len(counts))}
+    check(doc['meta']['trace_reopens'] == dict.fromkeys(expected, 0), 'unexpected trace reopen counts')
+    cores = doc['phase']['simulation']['roi']['core']
+    check(set(cores) == expected, 'unexpected ROI cores')
+    lines = log.read_text(errors='replace')
+    for phase, lengths in [('Warmup', [warmup] * len(counts)), ('Simulation', counts)]:
+        retired = re.findall(rf'^{phase} complete CPU (\d+) instructions: (\d+) cycles:', lines, re.M)
+        check(sorted((int(i), int(n)) for i, n in retired) == list(enumerate(lengths)),
+              f'unexpected per-core {phase} instruction counts')
+    for i, n in enumerate(counts):
+        core = cores[f'cpu{i}']
+        arm = core['aarch64']
+        check(core['cycles'] > 0 and core['instructions'] == arm['user'] == arm['opcode_records'] == n
+              and not arm['fallback_fragments'] and not arm['unresolved_branches'],
+              f'cpu{i} did not replay the exact physical user window')
 
 
 def evaluate(args):
@@ -115,29 +148,41 @@ def evaluate(args):
     config = expand(profile, cores, mapping, topology['nodes'])
     if args.livelock_period is not None:
         check(args.livelock_period > 0, 'livelock period must be positive')
+    # -w is shared by all cores. Padding or truncating a shorter trace would
+    # move the measured window relative to its original marker boundaries.
+    check(args.warmup_passes >= 0, 'warmup passes must be nonnegative')
+    check(not args.warmup_passes or len(set(counts)) == 1, 'whole-pass warmup requires equal trace lengths')
+    warmup = counts[0] * args.warmup_passes
+    check(warmup + max(counts) < 1 << 63, 'replay length exceeds the simulator limit')
+    for setting in args.overrides:
+        key, _, value = setting.partition('=')
+        check(key.strip() and value.strip(), 'expected --set KEY=VALUE')
+        check(key.strip() not in ('numa.cpu_to_node', 'numa.memory_policy', 'numa.fixed_node'),
+              'cannot override native NUMA placement')
     out.mkdir(parents=True, exist_ok=False)
+    if args.warmup_passes:
+        traces = [repeated_trace(t, out, args.warmup_passes) for t in traces]
     (out / 'cores.toml').write_text(config)
     cmd = [args.binary.resolve(), '--config', out / 'cores.toml', '--config', args.numa.resolve()]
     if cores > 1:
         cmd.extend(['--config', args.coherence.resolve()])
     if args.livelock_period is not None:
         cmd.extend(['--set', f'sim.livelock_period={args.livelock_period}'])
+    for setting in args.overrides:
+        cmd.extend(['--set', setting])
     cmd.extend(['--set', f'numa.cpu_to_node={mapping}', '--set', 'numa.memory_policy=fixed',
                 '--set', f'numa.fixed_node={home}', '--trace-version', '2', '--no-repeat',
-                '-w', '0', '--toml', out / 'stats.toml', '--', *traces])
+                '-w', str(warmup), '--toml', out / 'stats.toml', '--', *traces])
     with (out / 'simulation.log').open('wb') as stream:
         subprocess.run(cmd, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=args.timeout)
     doc = tomllib.loads((out / 'stats.toml').read_text())
-    m, roi = doc['meta'], doc['phase']['simulation']['roi']
-    check_run(doc, cmd, traces, mapping, home)
+    roi = doc['phase']['simulation']['roi']
+    check_run(doc, cmd, traces, mapping, home, warmup)
+    check_windows(doc, out / 'simulation.log', counts, warmup)
     cycles, per_core, periods = [], [], []
     for i, n in enumerate(counts):
         key = f'cpu{i}'
         core = roi['core'][key]
-        arm = core['aarch64']
-        check(core['instructions'] == arm['user'] == arm['opcode_records'] == n
-              and not arm['fallback_fragments'] and not arm['unresolved_branches']
-              and not m['trace_reopens'][key], f'{key} did not replay the exact physical user window')
         periods.append(int(1_000_000 / doc['config']['ooo_cpu'][key]['frequency']))
         cycles.append(core['cycles'])
         hw = samples[i::cores]
@@ -164,7 +209,7 @@ def evaluate(args):
     row = dict(workload=meta['workload'], kib=meta['kib'], steps=meta['steps'], cores=cores, cpu_nodes=mapping,
                home=home, samples=len(rounds), native_cycles=native_cycles, cycle_mad_pct=round(variation, 3),
                native_first_cycles=rounds[0]['cycles'], native_later_cycles=median(r['cycles'] for r in rounds[1:]),
-               sim_warmup=0, warnings='|'.join(warnings),
+               sim_warmup=warmup, warnings='|'.join(warnings),
                sim_cycles=max(cycles), cycle_error_pct=error(max(cycles), native_cycles),
                native_ipc=native_ipc, sim_ipc=ipc, ipc_error_pct=error(ipc, native_ipc),
                native_ns=native_ns, sim_ns=elapsed, ns_error_pct=error(elapsed, native_ns),
@@ -174,6 +219,9 @@ def evaluate(args):
     for key in ('transfers', 'remote_transfers', 'ownership_changes', 'false_sharing_candidates', 'remote_bytes',
                 'combined_stores', 'interlocked_forwards', 'forward_wait_ps'):
         row[key] = roi['coherence'][key] if cores > 1 else None
+    row.update(warmup_passes=args.warmup_passes,
+               first_cycle_error_pct=error(max(cycles), row['native_first_cycles']),
+               later_cycle_error_pct=error(max(cycles), row['native_later_cycles']))
     for name, records in [('cores', per_core), ('rounds', rounds), ('summary', [row])]:
         with (out / (name + '.csv')).open('x', newline='') as stream:
             writer = csv.DictWriter(stream, fieldnames=list(records[0]))
@@ -182,7 +230,7 @@ def evaluate(args):
     print(out / 'summary.csv')
 
 
-if __name__ == '__main__':
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('capture', type=Path)
     p.add_argument('native', type=Path)
@@ -192,8 +240,16 @@ if __name__ == '__main__':
     p.add_argument('--coherence', type=Path, default=ROOT / 'configs/kunpeng-coherence.toml')
     p.add_argument('--timeout', type=int, default=300)
     p.add_argument('--livelock-period', type=int, help='allow longer IPC windows for dependent memory chains')
+    p.add_argument('--warmup-passes', type=int, default=0, metavar='N',
+                   help='warm up with N complete passes before measuring one pass (requires equal lengths)')
+    p.add_argument('--set', dest='overrides', action='append', default=[], metavar='KEY=VALUE',
+                   help='override a simulator setting in command-line order, preserving native placement')
     p.add_argument('-o', '--output', required=True, type=Path)
+    return p.parse_args(argv)
+
+
+if __name__ == '__main__':
     try:
-        evaluate(p.parse_args())
+        evaluate(parse_args())
     except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as exc:
-        p.exit(1, f'evaluation failed: {exc}\n')
+        sys.exit(f'evaluation failed: {exc}')

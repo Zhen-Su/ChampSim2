@@ -36,7 +36,7 @@ struct sample {
 
 struct worker {
   _Alignas(128) unsigned id, cpu, node;
-  int pmu, instructions, branch, l1;
+  int pmu, instructions, misses, read_misses;
   struct sample runs[MAX_SAMPLES];
 };
 
@@ -207,9 +207,19 @@ static void counters(struct worker *w)
   check(w->pmu >= 0, "per-thread PMU cycles");
   w->instructions = counter(PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS, w->pmu);
   check(w->instructions >= 0, "per-thread PMU instructions");
-  w->branch = counter(PERF_TYPE_HARDWARE, PERF_COUNT_HW_BRANCH_MISSES, w->pmu);
-  w->l1 = counter(PERF_TYPE_HW_CACHE, PERF_COUNT_HW_CACHE_L1D | (PERF_COUNT_HW_CACHE_OP_READ << 8) |
-                                         (PERF_COUNT_HW_CACHE_RESULT_MISS << 16), w->pmu);
+#ifdef CHAMPSIM_PMU_LL
+  /* This calibration build needs both counters. A missing event must not
+   * be mistaken for a valid measurement of zero misses. */
+  w->misses = counter(PERF_TYPE_HARDWARE, PERF_COUNT_HW_CACHE_MISSES, w->pmu);
+  check(w->misses >= 0, "per-thread PMU cache_misses");
+  w->read_misses = counter(PERF_TYPE_HW_CACHE, PERF_COUNT_HW_CACHE_LL | (PERF_COUNT_HW_CACHE_OP_READ << 8) |
+                                                   (PERF_COUNT_HW_CACHE_RESULT_MISS << 16), w->pmu);
+  check(w->read_misses >= 0, "per-thread PMU ll_read_misses");
+#else
+  w->misses = counter(PERF_TYPE_HARDWARE, PERF_COUNT_HW_BRANCH_MISSES, w->pmu);
+  w->read_misses = counter(PERF_TYPE_HW_CACHE, PERF_COUNT_HW_CACHE_L1D | (PERF_COUNT_HW_CACHE_OP_READ << 8) |
+                                                   (PERF_COUNT_HW_CACHE_RESULT_MISS << 16), w->pmu);
+#endif
 }
 
 static uint64_t now_ns(void)
@@ -305,7 +315,7 @@ static void *worker_main(void *arg)
     s->checksum = value;
     if (!guest) {
       uint64_t *v = s->events;
-      size_t count = 2 + (w->branch >= 0) + (w->l1 >= 0);
+      size_t count = 2 + (w->misses >= 0) + (w->read_misses >= 0);
       size_t size = (count + 3) * sizeof(*v);
       if (read(w->pmu, v, size) != (ssize_t)size || v[0] != count || !v[1] || v[1] != v[2] || !v[3] || !v[4])
         fail("incomplete or multiplexed per-thread PMU counters");
@@ -326,7 +336,13 @@ static void *worker_main(void *arg)
 
 static void report(void)
 {
-  puts("sample,workload,worker,cpu,cpu_node,memory_cpu,memory_node,kib,steps,checksum,cycles,instructions,branch_misses,l1d_read_misses,start_ns,end_ns");
+  puts("sample,workload,worker,cpu,cpu_node,memory_cpu,memory_node,kib,steps,checksum,cycles,instructions,"
+#ifdef CHAMPSIM_PMU_LL
+       "cache_misses,ll_read_misses,"
+#else
+       "branch_misses,l1d_read_misses,"
+#endif
+       "start_ns,end_ns");
   uint64_t combined = 0;
   for (unsigned i = 0; i < samples; ++i) {
     for (unsigned k = 0; k < workers; ++k) {
@@ -339,11 +355,11 @@ static void report(void)
         fputs(",,,", stdout);
       else {
         printf("%" PRIu64 ",%" PRIu64 ",", s->events[3], s->events[4]);
-        if (w->branch >= 0)
+        if (w->misses >= 0)
           printf("%" PRIu64, s->events[5]);
         putchar(',');
-        if (w->l1 >= 0)
-          printf("%" PRIu64, s->events[5 + (w->branch >= 0)]);
+        if (w->read_misses >= 0)
+          printf("%" PRIu64, s->events[5 + (w->misses >= 0)]);
       }
       printf(",%" PRIu64 ",%" PRIu64 "\n", s->start, s->end);
     }
