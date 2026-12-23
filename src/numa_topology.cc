@@ -55,11 +55,14 @@ std::vector<std::vector<uint64_t>> champsim::parse_node_latencies(const char* ke
 }
 
 champsim::numa_topology::numa_topology(const runtime_config& cfg, std::size_t cpu_count, uint64_t bytes_per_node)
-    : nodes(cfg.positive_value<std::size_t>("numa.nodes", 2)), bandwidth_mbps(cfg.value<uint32_t>("numa.bandwidth_mbps", 0)),
+    : nodes(cfg.positive_value<std::size_t>("numa.nodes", 2)), controller_latency_ns(cfg.value<uint64_t>("numa.controller_latency_ns", 0)),
+      bandwidth_mbps(cfg.value<uint32_t>("numa.bandwidth_mbps", 0)),
       queue_size(cfg.positive_value<std::size_t>("numa.queue_size", 64)), fixed_node(cfg.value<std::size_t>("numa.fixed_node", 0)), capacity(bytes_per_node)
 {
   if (nodes > 64)
     throw std::runtime_error{"runtime config: numa.nodes must be at most 64"};
+  if (controller_latency_ns > max_latency_ns)
+    throw std::runtime_error{"runtime config: numa.controller_latency_ns must be at most 1000000"};
   if (cpu_count == 0 || cpu_count > 255)
     throw std::runtime_error{"runtime config: NUMA requires 1 to 255 CPUs"};
   if (queue_size > 1'048'576)

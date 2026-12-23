@@ -140,6 +140,7 @@ void to_json(nlohmann::json& j, const numa_statistics& stats)
                                               {"read_bytes", counters.read_bytes},
                                               {"write_bytes", counters.write_bytes},
                                               {"extra_latency_ps", counters.extra_latency_ps},
+                                              {"controller_latency_ps", counters.controller_latency_ps},
                                               {"serialization_ps", counters.serialization_ps},
                                               {"queue_delay_ps", counters.queue_delay_ps}};
     }

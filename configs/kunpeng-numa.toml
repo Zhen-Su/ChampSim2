@@ -4,4 +4,7 @@
 [numa]
 enabled = true
 nodes = 4
+# Effective on-chip path common to local and remote DRAM transactions.
+# Excludes the DRAM timings, NUMA hop and LLC hit response.
+controller_latency_ns = 40
 extra_latency_ns = "0,20,108,133;24,0,132,156;110,128,0,25;130,154,21,0"

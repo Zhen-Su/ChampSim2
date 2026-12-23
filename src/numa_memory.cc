@@ -73,8 +73,15 @@ class numa_memory final : public memory_backend, public operable
       ++path.reads;
       path.read_bytes += defs::block_size;
     }
-    if (source == home || warmup)
+    if (warmup)
       return current_time;
+
+    // The on-chip path to a controller is common to all homes. Charge it
+    // once per admitted transaction, outside link and DRAM occupancy.
+    const chrono::picoseconds controller{chrono::nanoseconds{topology.controller_latency_ns}};
+    path.controller_latency_ps += static_cast<uint64_t>(controller.count());
+    if (source == home)
+      return current_time + controller;
 
     // Full duplex. A read's data travels home -> requester; a writeback
     // uses the opposite link. Links between unrelated pairs are independent.
@@ -85,7 +92,7 @@ class numa_memory final : public memory_backend, public operable
     path.extra_latency_ps += static_cast<uint64_t>(extra.count());
     path.serialization_ps += static_cast<uint64_t>(service.count());
     path.queue_delay_ps += static_cast<uint64_t>((start - current_time).count());
-    return link + extra;
+    return link + extra + controller;
   }
 
   bool admit(request& packet, port queue, bool& full)
@@ -185,7 +192,7 @@ public:
     uint64_t worst_ns = 0;
     for (const auto& row : topology.extra_latency_ns)
       worst_ns = std::max(worst_ns, *std::max_element(row.begin(), row.end()));
-    return chrono::nanoseconds{worst_ns} + service + clock_period;
+    return chrono::nanoseconds{worst_ns + topology.controller_latency_ns} + service + clock_period;
   }
 
   memory_statistics statistics() const override

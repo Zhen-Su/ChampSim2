@@ -47,6 +47,7 @@ PY
 | `cpu_to_node` | `""` | 默认按模拟核心编号对节点数取模。双核可设 `"0,2"`，每个核心对应一个节点 |
 | `memory_policy` | `"first_touch"` | 物理页放置策略，见下文 |
 | `fixed_node` | `0` | 固定放置时优先使用的内存节点 |
+| `controller_latency_ns` | `0` | 本地与远端共用的控制器路径额外时间。每个被接收的内存事务计算一次，单位 ns，范围 0 至 1,000,000。预热时不计时，不占用链路或 DRAM 数据总线 |
 | `remote_latency_ns` | `0` | 未指定矩阵时，所有非本地请求的额外延迟，单位 ns |
 | `extra_latency_ns` | `""` | 非空时覆盖统一延迟。行是发起节点，列是内存节点。例如 `"0,28;30,0"`。对角线为 0，每项为 0 到 1,000,000 的整数 |
 | `bandwidth_mbps` | `0` | 每条有向数据链路的上限，单位为十进制 **MB/s**。0 表示不限速，DRAM 时序仍生效 |
@@ -75,6 +76,7 @@ PY
 | `queue_full_cycles` | 因节点缓冲已满而阻塞入口的内存时钟周期数，同一周期只计一次 |
 | `node0.to_node2.reads`、`writes` | 由节点 0 发起、目标为节点 2 的读、写事务数 |
 | `read_bytes`、`write_bytes` | 上述路径的缓存行传输字节数 |
+| `controller_latency_ps` | 该路径累计的控制器额外时间，单位 ps。计时区间内应等于读写事务总数乘以 `controller_latency_ns × 1000` |
 | `extra_latency_ps`、`serialization_ps`、`queue_delay_ps` | 该路径的额外时延、数据传输和链路排队时间总量，单位 ps。多个请求可以并行，不能将其总和直接当作 CPU 停顿时间 |
 
 原生内存统计中的 `dram.channelN.name` 标明节点及通道。Ramulator 2 的适配器计数按节点求和，原始数据按 `nodeN` 分组。使用极慢链路或强依赖访存负载时，可适当加大 `sim.livelock_period`，避免极低 IPC 触发检查。显式配置的 `sim.deadlock_cycle` 仍优先于自动计算的保护窗口。
@@ -90,7 +92,7 @@ PY
 | 2 | 231.580 | 249.952 | 121.806 | 146.560 |
 | 3 | 254.386 | 278.156 | 145.292 | 124.135 |
 
-[测量汇总](kunpeng-numa.csv)记录了各方向相对本地的差值和单线程顺序读取吞吐。用 `python3 tools/numa/overlay.py docs/kunpeng-numa.csv` 可复算[延迟配置](../configs/kunpeng-numa.toml)。更换机器后请按[测量指南](../tools/numa/README.md)重新采样。共享服务器的系统负载会影响时延，单线程读吞吐不能代表互连峰值。
+[测量汇总](kunpeng-numa.csv)记录了各方向相对本地的差值和单线程顺序读取吞吐。用 `python3 tools/numa/overlay.py docs/kunpeng-numa.csv --controller-latency-ns 40` 可复算[延迟配置](../configs/kunpeng-numa.toml)。40 ns 来自[独立的大工作集冷读校准](kunpeng-memory/README.md)，矩阵只描述相对本地的差值。更换机器后请按[测量指南](../tools/numa/README.md)重新采样。共享服务器的系统负载会影响时延，单线程读吞吐不能代表互连峰值。
 
 在同一份[查询程序](kunpeng.md#independent-results)的 585,847 条 ARM64 用户态指令上，用 P0 版 4 GHz 鲲鹏配置冷启动回放，模拟核位于节点 0。四次固定放置均有 4,110 个内存事务。
 

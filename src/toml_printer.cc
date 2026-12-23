@@ -427,6 +427,7 @@ std::vector<std::string> champsim::toml_printer::format(const numa_statistics& s
                   {"read_bytes", native_value(counters.read_bytes)},
                   {"write_bytes", native_value(counters.write_bytes)},
                   {"extra_latency_ps", native_value(counters.extra_latency_ps)},
+                  {"controller_latency_ps", native_value(counters.controller_latency_ps)},
                   {"serialization_ps", native_value(counters.serialization_ps)},
                   {"queue_delay_ps", native_value(counters.queue_delay_ps)}});
     }

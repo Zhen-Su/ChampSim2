@@ -39,6 +39,7 @@ struct numa_path_stats {
   uint64_t reads = 0, writes = 0;
   uint64_t read_bytes = 0, write_bytes = 0;
   uint64_t extra_latency_ps = 0, serialization_ps = 0, queue_delay_ps = 0;
+  uint64_t controller_latency_ps = 0;
 };
 
 struct numa_statistics {

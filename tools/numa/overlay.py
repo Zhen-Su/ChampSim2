@@ -6,7 +6,9 @@ import csv
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 
-def overlay(rows):
+def overlay(rows, controller_latency_ns=0):
+    if type(controller_latency_ns) is not int or not 0 <= controller_latency_ns <= 1_000_000:
+        raise ValueError('controller latency must be an integer in 0..1000000 ns')
     cpus = {}
     delays = {}
     for line, row in enumerate(rows, 2):
@@ -34,15 +36,18 @@ def overlay(rows):
         matrix = ';'.join(','.join(delays[i, j] for j in range(nodes)) for i in range(nodes))
     except KeyError as exc:
         raise ValueError(f'missing node pair {exc.args[0]}') from exc
-    return f'[numa]\nenabled = true\nnodes = {nodes}\nextra_latency_ns = "{matrix}"'
+    common = f'controller_latency_ns = {controller_latency_ns}\n' if controller_latency_ns else ''
+    return f'[numa]\nenabled = true\nnodes = {nodes}\n{common}extra_latency_ns = "{matrix}"'
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('summary')
+    parser.add_argument('--controller-latency-ns', type=int, default=0,
+                        help='independently calibrated on-chip overhead common to all memory nodes')
     args = parser.parse_args()
     try:
         with open(args.summary, newline='') as stream:
-            print(overlay(csv.DictReader(stream)))
+            print(overlay(csv.DictReader(stream), args.controller_latency_ns))
     except (OSError, ValueError, csv.Error) as error:
         parser.error(str(error))

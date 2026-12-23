@@ -34,6 +34,8 @@ python3 tools/numa/measure.py -o numa-pairs --cpus 0,32 --nodes 0,1 --mib 128 --
 python3 tools/numa/overlay.py numa-run/summary.csv > numa-run/latency.toml
 ```
 
-节点编号须从 0 连续编号，且每个源节点只用一个固定 CPU 测量所有目标节点。脚本按源节点排各行、目标节点排各列，将 `delta_ns` 四舍五入到整数纳秒。负数、缺失或重复的节点对都会导致转换失败。输出仅包含 `[numa]` 下的 `enabled`、`nodes` 和 `extra_latency_ns`。回放时在原有配置之后加 `--config numa-run/latency.toml`，再用 `--set` 指定模拟 CPU 归属和内存放置策略。例如单核可用 `--set numa.cpu_to_node=0 --set numa.memory_policy=fixed --set numa.fixed_node=1` 将源核放在节点 0、内存放在节点 1。
+节点编号须从 0 连续编号，且每个源节点只用一个固定 CPU 测量所有目标节点。脚本按源节点排各行、目标节点排各列，将 `delta_ns` 四舍五入到整数纳秒。负数、缺失或重复的节点对都会导致转换失败。默认输出 `[numa]` 下的 `enabled`、`nodes` 和 `extra_latency_ns`。若另有独立冷读校准，可用 `--controller-latency-ns N` 增加所有路径共同的延迟。该值不含模型已计算的 DRAM 时序和跨节点差值。复现鲲鹏配置时取 40，见[校准说明](../../docs/kunpeng-memory/README.md)。
+
+回放时在原有配置之后加 `--config numa-run/latency.toml`，再用 `--set` 指定模拟 CPU 归属和内存放置策略。例如单核可用 `--set numa.cpu_to_node=0 --set numa.memory_policy=fixed --set numa.fixed_node=1` 将源核放在节点 0、内存放在节点 1。
 
 运行纯 Python 回归检查可用 `python3 -B -m unittest discover -s tools/numa`。

@@ -41,7 +41,7 @@ class NumaMeasurements(unittest.TestCase):
     def test_published_profile_matches_the_measured_matrix(self):
         root = Path(__file__).resolve().parents[2]
         with (root / 'docs' / 'kunpeng-numa.csv').open(newline='') as source:
-            generated = overlay(csv.DictReader(source))
+            generated = overlay(csv.DictReader(source), controller_latency_ns=40)
         profile = (root / 'configs' / 'kunpeng-numa.toml').read_text()
         self.assertEqual(generated, '\n'.join(line for line in profile.splitlines() if line and not line.startswith('#')))
 
@@ -50,6 +50,9 @@ class NumaMeasurements(unittest.TestCase):
                 for cpu, i, j, ns in [(4, 1, 0, '10.5'), (2, 0, 1, '20.49'), (2, 0, 0, '0'), (4, 1, 1, '0')]]
         self.assertEqual(overlay(rows), '[numa]\nenabled = true\nnodes = 2\nextra_latency_ns = "0,20;11,0"')
         self.assertIn('extra_latency_ns = "0"', overlay([rows[2]]))
+        for invalid in (-1, 1_000_001, 1.5, True):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                overlay(rows, invalid)
         for bad in ([], rows[1:], rows * 2, rows[1:] + [dict(rows[0], cpu=1)]):
             with self.assertRaises(ValueError):
                 overlay(bad)

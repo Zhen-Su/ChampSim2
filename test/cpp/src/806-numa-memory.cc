@@ -82,6 +82,47 @@ TEST_CASE_METHOD(nodes, "Remote transit cannot hold up a faster local arrival", 
     CHECK(d->finalizations == 1);
 }
 
+TEST_CASE_METHOD(nodes, "Controller transit is common to both homes and does not serialize requests", "[numa]")
+{
+  const bool warm = GENERATE(false, true);
+  champsim::runtime_config cfg;
+  cfg.set("numa.memory_policy=interleave");
+  cfg.set("numa.extra_latency_ns=0,5;10,0");
+  cfg.set("numa.controller_latency_ns=10");
+  start(cfg, warm);
+  CHECK(backend->max_transport_delay() >= champsim::chrono::nanoseconds{20});
+  REQUIRE(feed.add_rq(packet(0, page)));
+  REQUIRE(feed.add_rq(packet(0, 2 * page)));
+  REQUIRE(feed.add_wq(packet(0, 4 * page, access_type::WRITE)));
+  if (!warm) {
+    tick(16); // 625 ps per controller tick
+    CHECK(drivers[0]->accepted.empty());
+    CHECK(drivers[1]->accepted.empty());
+  }
+  tick();
+  CHECK(drivers[0]->accepted.size() == (warm ? 0 : 2));
+  if (warm)
+    CHECK(feed.returned.size() == 2); // Warmup replies bypass the timing driver.
+  if (!warm) {
+    tick(7);
+    CHECK(drivers[1]->accepted.empty());
+    tick();
+  }
+  CHECK(drivers[1]->accepted.size() == (warm ? 0 : 1));
+  const auto stats = *backend->statistics().sim_numa;
+  CHECK(stats.paths[0][0].controller_latency_ps == (warm ? 0 : 20000));
+  CHECK(stats.paths[0][1].controller_latency_ps == (warm ? 0 : 10000));
+  CHECK(stats.paths[0][0].extra_latency_ps == 0);
+  CHECK(stats.paths[0][1].extra_latency_ps == (warm ? 0 : 5000));
+}
+
+TEST_CASE_METHOD(nodes, "Invalid controller transit times are rejected", "[numa]")
+{
+  champsim::runtime_config cfg;
+  cfg.set(GENERATE("numa.controller_latency_ns=-1", "numa.controller_latency_ns=1000001"));
+  REQUIRE_THROWS_AS(start(cfg), std::runtime_error);
+}
+
 TEST_CASE_METHOD(nodes, "Remote reads serialize without blocking a write on the reverse link", "[numa]")
 {
   champsim::runtime_config cfg;

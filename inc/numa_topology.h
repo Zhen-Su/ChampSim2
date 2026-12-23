@@ -20,6 +20,7 @@ struct numa_topology {
   std::size_t nodes;
   std::vector<std::size_t> cpu_to_node;
   std::vector<std::vector<uint64_t>> extra_latency_ns;
+  uint64_t controller_latency_ns;
   uint64_t bandwidth_mbps;
   std::size_t queue_size;
 
