@@ -228,7 +228,13 @@ std::vector<phase_stats> main(environment& env, std::vector<phase_info>& phases,
 
   champsim::chrono::clock global_clock;
   std::vector<phase_stats> results;
+  bool warmed = false;
   for (auto phase : phases) {
+    if (warmed && !phase.is_warmup && knobs.warmup_retention_pct < 100) {
+      for (CACHE& cache : env.cache_view())
+        cache.retain_warmup_lines(knobs.warmup_retention_pct);
+    }
+    warmed = phase.is_warmup && phase.length > 0;
     // call event listeners
     handle_event<Event::BEGIN_PHASE>(phase.is_warmup);
     // handle_begin_phase(0, phase.is_warmup);

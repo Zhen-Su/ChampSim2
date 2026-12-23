@@ -105,6 +105,47 @@ struct coherent_pair {
 };
 } // namespace
 
+TEST_CASE_METHOD(coherent_pair, "Warmup retention is deterministic across copies and preserves dirty lines", "[cache][warmup]")
+{
+  auto& first = env.l1[0];
+  auto& second = env.l1[1];
+  REQUIRE_THROWS_AS(first.retain_warmup_lines(101), std::invalid_argument);
+  REQUIRE(first.block.size() >= 128);
+  for (std::size_t i = 0; i < 128; ++i) {
+    first.block[i].address = champsim::address{(i + 1) * 128};
+    first.block[i].valid = true;
+    second.block[127 - i].address = champsim::address{(i + 1) * 128 + 8};
+    second.block[127 - i].valid = true;
+  }
+  first.retain_warmup_lines(100);
+  CHECK(std::count_if(first.block.begin(), first.block.end(), [](const auto& line) { return line.valid; }) == 128);
+  first.retain_warmup_lines(50);
+  second.retain_warmup_lines(50);
+  const auto kept = std::count_if(first.block.begin(), first.block.end(), [](const auto& line) { return line.valid; });
+  CHECK(kept > 0);
+  CHECK(kept < 128);
+  for (std::size_t i = 0; i < 128; ++i)
+    CHECK(first.block[i].valid == second.block[127 - i].valid);
+  first.block[0].valid = first.block[0].dirty = true;
+  first.retain_warmup_lines(0);
+  CHECK(first.block[0].valid);
+  CHECK(first.block[0].dirty);
+  CHECK(std::none_of(first.block.begin() + 1, first.block.end(), [](const auto& line) { return line.valid; }));
+}
+
+TEST_CASE_METHOD(coherent_pair, "Discarded warmup copies no longer require invalidation", "[coherence][warmup]")
+{
+  env.issue(access_packet(0, access_type::LOAD));
+  REQUIRE(line_present(env.l1[0]));
+  for (auto* cache : env.caches)
+    cache->retain_warmup_lines(0);
+  REQUIRE_FALSE(line_present(env.l1[0]));
+  dir.reset_stats();
+  env.issue(access_packet(1, access_type::WRITE));
+  CHECK(dir.statistics().invalidations == 0);
+  CHECK(dir.statistics().transfers == 0);
+}
+
 TEST_CASE_METHOD(coherent_pair, "A read of a peer's written line transfers data without querying the reader's L2", "[coherence][trace-sharing]")
 {
   env.issue(access_packet(0, access_type::WRITE));

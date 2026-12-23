@@ -47,6 +47,8 @@ struct simulation_knobs {
   int deadlock_cycle{500};
   // Cycles between livelock IPC checks.
   uint64_t livelock_period{10000000};
+  // Approximate clean-line residency across the warmup-to-ROI boundary.
+  unsigned warmup_retention_pct{100};
 };
 
 #ifdef DEBUG_PRINT

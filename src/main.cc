@@ -225,6 +225,9 @@ int main(int argc, char** argv) // NOLINT(bugprone-exception-escape)
       runtime_cfg.override_effective("sim.heartbeat_frequency", heartbeat_frequency);
     }
     sim_knobs.livelock_period = runtime_cfg.positive_value<uint64_t>("sim.livelock_period", sim_knobs.livelock_period);
+    sim_knobs.warmup_retention_pct = runtime_cfg.value<unsigned>("sim.warmup_retention_pct", 100);
+    if (sim_knobs.warmup_retention_pct > 100)
+      throw std::runtime_error{"runtime config: sim.warmup_retention_pct must be in [0,100]"};
 
     built_environment.emplace(runtime_cfg);
     auto deadlock_default = sim_knobs.deadlock_cycle;
@@ -377,6 +380,8 @@ int main(int argc, char** argv) // NOLINT(bugprone-exception-escape)
   }
 
   try {
+    if (sim_knobs.warmup_retention_pct != 100 && warmup_instructions == 0)
+      throw std::runtime_error{"sim.warmup_retention_pct requires nonzero warmup instructions"};
     std::vector<champsim::tracereader> traces;
     std::transform(std::begin(trace_names), std::end(trace_names), std::back_inserter(traces),
                    [knob_cloudsuite, trace_version, repeat = simulation_given && !no_repeat, i = uint8_t(0)](auto name) mutable {

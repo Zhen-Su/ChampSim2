@@ -841,6 +841,29 @@ uint64_t CACHE::get_way(uint64_t address, uint64_t /*unused set index*/) const
 }
 // LCOV_EXCL_STOP
 
+void CACHE::retain_warmup_lines(unsigned percent)
+{
+  if (percent > 100)
+    throw std::invalid_argument{"warmup retention must be in [0,100]"};
+  if (vmem != nullptr || perfect || percent == 100)
+    return;
+
+  // Sample by physical block, not by set, way, CPU or iteration order. All
+  // copies see the same selection, including aliases and strided accesses.
+  // Never discard a dirty block or cancel an in-flight transaction here.
+  for (auto& line : block) {
+    if (!line.valid || line.dirty)
+      continue;
+    const auto id = champsim::block_number{line.address}.to<uint64_t>();
+    const auto bucket = ((id * 0x9e3779b97f4a7c15ULL) >> 32) * 100 >> 32;
+    if (bucket >= percent) {
+      if (directory)
+        directory->evict(line.address, directory_cpu, directory_level);
+      line.valid = false;
+    }
+  }
+}
+
 long CACHE::invalidate_entry(champsim::address inval_addr)
 {
   auto matches = matches_address(inval_addr);
