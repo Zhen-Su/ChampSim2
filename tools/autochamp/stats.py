@@ -1,11 +1,18 @@
-"""Extract single-core ROI measurements from ChampSim2 statistics TOML."""
+"""Extract ROI measurements from ChampSim2 statistics TOML."""
 
 import math
 from pathlib import Path
 import tomllib
 
 
-_CACHES = {"l1d": "cpu0_l1d", "l2c": "cpu0_l2c", "llc": "llc"}
+_CACHES = ("l1d", "l2c", "llc")
+_SHARED = {
+    "numa": ("local_requests", "remote_requests", "queue_full_cycles"),
+    "coherence": ("read_requests", "exclusive_requests", "upgrades", "invalidations",
+                  "acknowledgements", "transfers", "ownership_changes", "false_sharing_candidates",
+                  "remote_transfers", "control_bytes", "data_bytes", "remote_bytes",
+                  "service_ps", "queue_delay_ps", "line_wait_ps"),
+}
 FIELDS = (
     "instructions", "cycles", "ipc", "total_branches", "total_mispredicts",
     "branch_mpki", "branch_accuracy_pct",
@@ -38,7 +45,72 @@ def _counter(table: dict, key: str, *, positive: bool = False) -> int:
     return value
 
 
-def read_stats(path: Path, *, trace_version: int, warmup: int, instructions: int, trace: str,
+def multicore_fields(cores):
+    if cores == 1:
+        return ()
+    return ("num_cpus", "elapsed_ns", "throughput_mips",
+            *(f"cpu{i}.{k}" for i in range(cores) for k in ("trace", "trace_reopens", *FIELDS)),
+            *(f"{name}.{k}" for name, keys in _SHARED.items() for k in keys))
+
+
+def _core_counts(document, cpu, trace, instructions, no_repeat):
+    recorded = _table(document, "phase.simulation.trace").get(cpu)
+    if recorded != trace:
+        raise ValueError(f"Expected phase.simulation.trace.{cpu} = {trace!r}, got {recorded!r}")
+    # Retirement can overshoot the instruction budget on the last cycle
+    # except when --no-repeat enforces an exact measurement window.
+    core = _table(document, f"phase.simulation.roi.core.{cpu}")
+    counts = {k: _counter(core, k, positive=True) for k in ("instructions", "cycles")}
+    retired = counts["instructions"]
+    if retired < instructions:
+        raise ValueError(f"{cpu}: only {retired} ROI instructions retired, expected at least {instructions}")
+    if no_repeat:
+        meta = document["meta"]
+        if meta.get("no_repeat") is not True or _counter(_table(meta, "trace_reopens"), cpu) != 0:
+            raise ValueError(f"{cpu}: expected single-pass statistics with no trace reopens")
+        if retired != instructions:
+            raise ValueError(f"{cpu}: single pass retired {retired} instructions, expected exactly {instructions}")
+    for key in ("total_branches", "total_mispredicts"):
+        counts[key] = _counter(core, key)
+    if counts["total_mispredicts"] > counts["total_branches"]:
+        raise ValueError(f"{cpu}: ROI total_mispredicts exceeds total_branches")
+    for level in _CACHES:
+        name = level if level == "llc" else f"{cpu}_{level}"
+        cache = _table(document, f"phase.simulation.roi.cache.{name}.{cpu}", optional=True)
+        for key in ("load_hit", "load_miss"):
+            counts[f"{level}_{key}"] = _counter(cache, key) if key in cache else None
+    return counts
+
+
+def _summarize(counts):
+    """Compute rates after summing counters across the participating cores."""
+    def total(key):
+        values = [c[key] for c in counts]
+        return None if None in values else sum(values)
+
+    retired, cycles = total("instructions"), max(c["cycles"] for c in counts)
+    branches, wrong = total("total_branches"), total("total_mispredicts")
+    row = {
+        "instructions": retired, "cycles": cycles, "ipc": retired / cycles,
+        "total_branches": branches, "total_mispredicts": wrong,
+        "branch_mpki": 1000 * wrong / retired,
+        "branch_accuracy_pct": 100 * (branches - wrong) / branches if branches else None,
+    }
+    for level in _CACHES:
+        prefix = f"{level}_load_"
+        hits, misses = total(prefix + "hit"), total(prefix + "miss")
+        loads = hits + misses if hits is not None and misses is not None else None
+        row[prefix + "hit"] = hits
+        row[prefix + "miss"] = misses
+        row[prefix + "hit_pct"] = 100 * hits / loads if loads else None
+        row[prefix + "miss_pct"] = 100 * misses / loads if loads else None
+    for level in _CACHES:
+        misses = row[f"{level}_load_miss"]
+        row[f"{level}_load_mpki"] = 1000 * misses / retired if misses is not None else None
+    return row
+
+
+def read_stats(path: Path, *, trace_version: int, warmup: int, instructions: int, trace: str | list[str],
                metrics: tuple[str, ...] = (), command_line: str | None = None,
                no_repeat: bool = False) -> dict[str, object]:
     """Validate run identity and compute ratios from unrounded counters.
@@ -59,8 +131,9 @@ def read_stats(path: Path, *, trace_version: int, warmup: int, instructions: int
     # invocation so swapping two configs of the same trace cannot skew speedup.
     if command_line is not None and meta.get("command_line") != command_line:
         raise ValueError("Statistics command line does not match this job")
+    traces = [trace] if isinstance(trace, str) else trace
     expected = {
-        "num_cpus": 1,
+        "num_cpus": len(traces),
         "trace_version": trace_version,
         "warmup_instructions": warmup,
         "simulation_instructions": instructions,
@@ -69,46 +142,33 @@ def read_stats(path: Path, *, trace_version: int, warmup: int, instructions: int
         actual = meta.get(key)
         if type(actual) is not int or actual != value:
             raise ValueError(f"Expected meta.{key} = {value}, got {actual!r}")
-    recorded_trace = _table(document, "phase.simulation.trace").get("cpu0")
-    if recorded_trace != trace:
-        raise ValueError(f"Expected phase.simulation.trace.cpu0 = {trace!r}, got {recorded_trace!r}")
-
-    # Retirement can overshoot the instruction budget on the last cycle.
-    core = _table(document, "phase.simulation.roi.core.cpu0")
-    retired = _counter(core, "instructions", positive=True)
-    if retired < instructions:
-        raise ValueError(f"Only {retired} ROI instructions retired, expected at least {instructions}")
-    if no_repeat:
-        if meta.get("no_repeat") is not True or _counter(_table(meta, "trace_reopens"), "cpu0") != 0:
-            raise ValueError("Expected single-pass statistics with no trace reopens")
-        if retired != instructions:
-            raise ValueError(f"Single pass retired {retired} instructions, expected exactly {instructions}")
-    cycles = _counter(core, "cycles", positive=True)
-    branches = _counter(core, "total_branches")
-    misses = _counter(core, "total_mispredicts")
-    if misses > branches:
-        raise ValueError("ROI total_mispredicts exceeds total_branches")
-    row: dict[str, object] = {
-        "instructions": retired,
-        "cycles": cycles,
-        "ipc": retired / cycles,
-        "total_branches": branches,
-        "total_mispredicts": misses,
-        "branch_mpki": 1000 * misses / retired,
-        "branch_accuracy_pct": 100 * (branches - misses) / branches if branches else None,
-    }
-    for level, name in _CACHES.items():
-        cache = _table(document, f"phase.simulation.roi.cache.{name}.cpu0", optional=True)
-        hits = _counter(cache, "load_hit") if "load_hit" in cache else None
-        misses = _counter(cache, "load_miss") if "load_miss" in cache else None
-        loads = hits + misses if hits is not None and misses is not None else None
-        row[f"{level}_load_hit"] = hits
-        row[f"{level}_load_miss"] = misses
-        row[f"{level}_load_hit_pct"] = 100 * hits / loads if loads else None
-        row[f"{level}_load_miss_pct"] = 100 * misses / loads if loads else None
-    for level in _CACHES:
-        misses = row[f"{level}_load_miss"]
-        row[f"{level}_load_mpki"] = 1000 * misses / retired if misses is not None else None
+    counts = [_core_counts(document, f"cpu{i}", name, instructions, no_repeat) for i, name in enumerate(traces)]
+    row = _summarize(counts)
+    if len(traces) > 1:
+        # One common cycle unit is needed for sum(instructions)/max(cycles).
+        frequencies = [_table(document, f"config.ooo_cpu.cpu{i}", optional=True).get("frequency")
+                       for i in range(len(traces))]
+        frequency = frequencies[0]
+        if any(f != frequency for f in frequencies):
+            raise ValueError("Multi-core IPC requires identical core frequencies")
+        if frequency is not None:
+            # Match static_environment.cc, which truncates the period to whole ps.
+            if type(frequency) not in (int, float) or not 0 < frequency <= 1_000_000:
+                raise ValueError("Invalid core frequency in MHz")
+            elapsed_ps = row["cycles"] * int(1_000_000 / frequency)
+            row["elapsed_ns"] = elapsed_ps / 1_000
+            row["throughput_mips"] = row["instructions"] * 1_000_000 / elapsed_ps
+        row["num_cpus"] = len(traces)
+        for i, core in enumerate(counts):
+            row[f"cpu{i}.trace"] = traces[i]
+            row[f"cpu{i}.trace_reopens"] = _counter(_table(meta, "trace_reopens"), f"cpu{i}")
+            row.update({f"cpu{i}.{key}": value for key, value in _summarize([core]).items()})
+        for section, keys in _SHARED.items():
+            table = _table(document, f"phase.simulation.roi.{section}", optional=True)
+            if _table(document, f"config.{section}", optional=True).get("enabled") is True and not table:
+                raise ValueError(f"Missing enabled ROI statistics for {section}")
+            for key in keys:
+                row[f"{section}.{key}"] = _counter(table, key) if key in table else None
 
     for metric in metrics:
         value = document["phase"]["simulation"]["roi"]
