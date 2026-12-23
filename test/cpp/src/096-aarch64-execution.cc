@@ -31,7 +31,8 @@ TEST_CASE("AArch64 execution timing defaults to a bypass and advertises every kn
   CHECK(model.issue(udiv, 0, false));
   CHECK(model.issue(udiv, 0, false));
   CHECK(model.store_forward_latency() == 0);
-  CHECK(cfg.consulted().size() == 50); // five controls, six base groups and nine optional subgroups
+  CHECK(model.latency(0xca407800, false) == 0);
+  CHECK(cfg.consulted().size() == 51); // six controls, six base groups and nine optional subgroups
 }
 
 TEST_CASE_METHOD(arm_execution, "AArch64 execution uses independent latency settings for all six groups")
@@ -59,6 +60,32 @@ TEST_CASE_METHOD(arm_execution, "AArch64 execution uses independent latency sett
   CHECK(model.latency(ldr, true) == 7);
   CHECK(model.latency(ldp_q, true) == 7);
   CHECK(model.latency(0, true) == 7);
+}
+
+TEST_CASE_METHOD(arm_execution, "AArch64 shifted logical operands can add latency while sharing integer ports")
+{
+  cfg.set("ooo_cpu.cpu0.aarch64.integer.latency=3");
+  cfg.set("ooo_cpu.cpu0.aarch64.integer.ports=1");
+  cfg.set("ooo_cpu.cpu0.aarch64.integer.initiation_interval=2");
+  configure();
+  CHECK(model.latency(0xca407800, false) == 3); // EOR X0,X0,X0,LSR #30 inherits integer latency
+  cfg.set("ooo_cpu.cpu0.aarch64.logical_shifted.latency=4");
+  configure();
+  CHECK(cfg.unconsulted_keys().empty());
+  // AND W,LSL #1; EOR X,LSR #30; BIC W,ASR #31; ORR X,ROR #63.
+  for (const auto op : {0x0a020420u, 0xca407800u, 0x0aa27c20u, 0xaac2fc20u}) {
+    CAPTURE(op);
+    CHECK(model.latency(op, false) == 4);
+    CHECK(model.latency(op, true) == 1);
+  }
+  CHECK(model.latency(0xca000000, false) == 3); // EOR without shift
+  CHECK(model.latency(0x4a408000, false) == 3); // reserved W shift of 32
+  CHECK(model.latency(0x8b020420, false) == 3); // ADD X0,X1,X2,LSL #1
+  CHECK(model.latency(0x92401c20, false) == 3); // AND immediate
+  CHECK(model.issue(0xca407800, 0, false));
+  CHECK_FALSE(model.issue(add, 1, false));
+  CHECK(model.issue(add, 2, false));
+  CHECK_FALSE(model.issue(0xca407800, 3, false));
 }
 
 TEST_CASE_METHOD(arm_execution, "AArch64 FP subgroups inherit both latency and shared ports unless specialized")
@@ -189,7 +216,7 @@ TEST_CASE_METHOD(arm_execution, "AArch64 execution rejects impossible reservatio
   const auto invalid =
       GENERATE("pair_agu_cost=0", "pair_agu_cost=3", "agu.ports=1", "simd.ports=0", "fp.latency=0", "integer.initiation_interval=-1", "multiply.ports=65536",
                "divide.initiation_interval=0", "fp_simd_ports=-1", "fp_divide.initiation_interval=8", "simd_fma.latency=0", "simd_sqrt.ports=65536",
-               "store_forward_latency=-1");
+               "store_forward_latency=-1", "logical_shifted.latency=0");
   CAPTURE(invalid);
   cfg.set(std::string{"ooo_cpu.cpu0.aarch64."} + invalid);
   REQUIRE_THROWS_AS(configure(), std::runtime_error);

@@ -60,6 +60,7 @@ class execution_model
   bool active = false;
   bool overlap_load = false;
   unsigned forward_latency = 0;
+  unsigned logical_shifted_latency = 1;
   unsigned pair_agu_cost = 2;
   uint16_t fp_simd_ports = 0;
   uint16_t fp_simd_issued = 0;
@@ -138,6 +139,7 @@ public:
     forward_latency = cfg.value<unsigned>(base + "store_forward_latency", 0);
     pair_agu_cost = cfg.positive_value<unsigned>(base + "pair_agu_cost", 2);
     units[integer] = make_unit("integer", 1, 1, 3);
+    logical_shifted_latency = cfg.positive_value<unsigned>(base + "logical_shifted.latency", units[integer].latency);
     units[multiply] = make_unit("multiply", 3, 1, 1);
     units[divide] = make_unit("divide", 12, 12, 1);
     units[fp] = make_unit("fp", 4, 1, 2);
@@ -174,7 +176,19 @@ public:
   [[nodiscard]] bool early_load() const { return active && overlap_load; }
   [[nodiscard]] unsigned store_forward_latency() const { return active ? forward_latency : 0; }
 
-  [[nodiscard]] unsigned latency(uint32_t opcode, bool has_memory) const { return active ? units[classify(opcode, has_memory)].latency : 0; }
+  [[nodiscard]] unsigned latency(uint32_t opcode, bool has_memory) const
+  {
+    if (!active)
+      return 0;
+    // Logical (shifted register) shares integer issue ports. Bits 15:10
+    // encode the shift amount. W-register forms reserve imm6[5] = 1.
+    if (!has_memory && (opcode & 0x1f000000u) == 0x0a000000u) {
+      const auto amount = (opcode >> 10) & 63u;
+      if (amount != 0 && (amount < 32 || (opcode >> 31) != 0))
+        return logical_shifted_latency;
+    }
+    return units[classify(opcode, has_memory)].latency;
+  }
 
   [[nodiscard]] bool issue(uint32_t opcode, uint64_t cycle, bool has_memory)
   {
