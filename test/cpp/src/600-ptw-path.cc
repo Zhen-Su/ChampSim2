@@ -135,160 +135,71 @@ SCENARIO("Issuing a PTW fills the PSCLs")
   }
 }
 
-SCENARIO("PSCLs can reduce the number of issued translation requests")
+TEST_CASE("A PSCL hit reads exactly the remaining page table entries in order", "[ptw]")
 {
-  GIVEN("A 5-level virtual memory and one issued packet")
-  {
-    constexpr std::size_t levels = 5;
-    MEMORY_CONTROLLER dram{champsim::chrono::picoseconds{3200},
-                           champsim::chrono::picoseconds{6400},
-                           std::size_t{18},
-                           std::size_t{18},
-                           std::size_t{18},
-                           std::size_t{38},
-                           champsim::chrono::microseconds{64000},
-                           {},
-                           64,
-                           64,
-                           1,
-                           champsim::data::bytes{8},
-                           1024,
-                           1024,
-                           4,
-                           4,
-                           4,
-                           8192};
-    VirtualMemory vmem{champsim::data::bytes{1 << 12}, levels, champsim::chrono::nanoseconds{640}, dram};
+  const auto levels = GENERATE(4u, 5u);
+  CAPTURE(levels);
+  auto check_walks = [levels](champsim::ptw_builder builder, uint64_t changed_bits, std::size_t expected_reads) {
+    CAPTURE(changed_bits, expected_reads);
+    VirtualMemory vmem{champsim::data::bytes{4096}, levels, champsim::chrono::nanoseconds{0}, champsim::data::bytes{1 << 24}};
     do_nothing_MRC mock_ll;
     to_rq_MRP mock_ul;
-    PageTableWalker uut{champsim::ptw_builder{champsim::defaults::default_ptw}
-                            .name("600c-uut")
-                            .clock_period(champsim::chrono::picoseconds{3200})
-                            .upper_levels({&mock_ul.queues})
-                            .lower_level(&mock_ll.queues)
-                            .virtual_memory(&vmem)
-                            .add_pscl(5, 1, 1)
-                            .add_pscl(4, 1, 1)
-                            .add_pscl(3, 1, 1)
-                            .add_pscl(2, 1, 1)};
-
-    std::array<champsim::operable*, 3> elements{{&mock_ul, &uut, &mock_ll}};
-
+    PageTableWalker uut{builder.upper_levels({&mock_ul.queues}).lower_level(&mock_ll.queues).virtual_memory(&vmem)};
     uut.warmup = false;
     uut.begin_phase();
 
-    decltype(mock_ul)::request_type seed;
-    seed.address = champsim::address{0xffff'ffff'ffff'ffff};
-    seed.v_address = seed.address;
-    seed.cpu = 0;
-
-    auto seed_result = mock_ul.issue(seed);
-    REQUIRE(seed_result);
-
-    for (auto i = 0; i < 10000; ++i)
-      for (auto elem : elements)
-        elem->_operate();
-
-    WHEN("The PTW receives the same request")
-    {
+    auto walk = [&](champsim::address va, std::size_t reads) {
+      mock_ul.packets.clear();
       mock_ll.addresses.clear();
-
-      auto test_result = mock_ul.issue(seed);
-      REQUIRE(test_result);
-
-      for (auto i = 0; i < 10000; ++i)
-        for (auto elem : elements)
-          elem->_operate();
-
-      THEN("2 requests are issued")
-      {
-        REQUIRE(mock_ll.packet_count() == 2);
-        REQUIRE(mock_ul.packets.back().return_time > 0);
+      to_rq_MRP::request_type request;
+      request.cpu = 0;
+      request.address = request.v_address = va;
+      REQUIRE(mock_ul.issue(request));
+      for (int cycle = 0; cycle < 64 && mock_ul.packets.back().return_time == 0; ++cycle) {
+        mock_ul._operate();
+        uut._operate();
+        mock_ll._operate();
       }
-    }
-
-    WHEN("The PTW receives a nearby request")
-    {
-      mock_ll.addresses.clear();
-
-      decltype(mock_ul)::request_type test = seed;
-      test.address = champsim::address{0xffff'ffff'ffc0'0000};
-      test.v_address = test.address;
-      auto test_result = mock_ul.issue(test);
-      REQUIRE(test_result);
-
-      for (auto i = 0; i < 10000; ++i)
-        for (auto elem : elements)
-          elem->_operate();
-
-      THEN("3 requests are issued")
-      {
-        REQUIRE(mock_ll.packet_count() == 3);
-        REQUIRE(mock_ul.packets.back().return_time > 0);
+      REQUIRE(mock_ul.packets.back().return_time > 0);
+      REQUIRE(mock_ll.packet_count() == reads);
+      for (std::size_t i = 0; i < reads; ++i) {
+        CAPTURE(i);
+        CHECK(mock_ll.addresses.at(i) == vmem.get_pte_pa(0, champsim::page_number{va}, reads - i).first);
       }
-    }
+    };
 
-    WHEN("The PTW receives a less-nearby request")
-    {
-      mock_ll.addresses.clear();
+    constexpr uint64_t seed = 0x0000'0123'4567'8000;
+    walk(champsim::address{seed}, levels);
+    walk(champsim::address{seed ^ changed_bits}, expected_reads);
+  };
 
-      decltype(mock_ul)::request_type test = seed;
-      test.address = champsim::address{0xffff'ffff'8000'0000};
-      test.v_address = test.address;
-      auto test_result = mock_ul.issue(test);
-      REQUIRE(test_result);
+  SECTION("The same page and an adjacent page both require just their own leaf PTE")
+  {
+    check_walks(champsim::defaults::default_ptw, 0, 1);
+    check_walks(champsim::defaults::default_ptw, 1ULL << 12, 1);
+  }
 
-      for (auto i = 0; i < 10000; ++i)
-        for (auto elem : elements)
-          elem->_operate();
+  SECTION("A changed index at each higher level resumes at that level")
+  {
+    for (unsigned level = 2; level <= levels; ++level)
+      check_walks(champsim::defaults::default_ptw, 1ULL << (12 + 9 * (level - 1)), level);
+  }
 
-      THEN("4 requests are issued")
-      {
-        REQUIRE(mock_ll.packet_count() == 4);
-        REQUIRE(mock_ul.packets.back().return_time > 0);
-      }
-    }
+  SECTION("A single cached prefix skips only its ancestors and its own PTE")
+  {
+    check_walks(champsim::ptw_builder{}.add_pscl(3, 1, 1), 0, 2);
+  }
 
-    WHEN("The PTW receives a distant request")
-    {
-      mock_ll.addresses.clear();
+  SECTION("Nonconsecutive caches select the deepest matching prefix")
+  {
+    champsim::ptw_builder sparse;
+    sparse.add_pscl(2, 1, 1).add_pscl(4, 1, 1);
+    check_walks(sparse, 1ULL << 12, 1);
+    check_walks(sparse, 1ULL << 21, 3);
+  }
 
-      decltype(mock_ul)::request_type test = seed;
-      test.address = champsim::address{0xffff'ff00'0000'0000};
-      test.v_address = test.address;
-      auto test_result = mock_ul.issue(test);
-      REQUIRE(test_result);
-
-      for (auto i = 0; i < 10000; ++i)
-        for (auto elem : elements)
-          elem->_operate();
-
-      THEN("5 requests are issued")
-      {
-        REQUIRE(mock_ll.packet_count() == 5);
-        REQUIRE(mock_ul.packets.back().return_time > 0);
-      }
-    }
-
-    WHEN("The PTW receives a very distant request")
-    {
-      mock_ll.addresses.clear();
-
-      decltype(mock_ul)::request_type test = seed;
-      test.address = champsim::address{0xfffe'0000'0000'0000};
-      test.v_address = test.address;
-      auto test_result = mock_ul.issue(test);
-      REQUIRE(test_result);
-
-      for (auto i = 0; i < 10000; ++i)
-        for (auto elem : elements)
-          elem->_operate();
-
-      THEN("5 requests are issued")
-      {
-        REQUIRE(mock_ll.packet_count() == 5);
-        REQUIRE(mock_ul.packets.back().return_time > 0);
-      }
-    }
+  SECTION("Without a PSCL the same page still requires a complete walk")
+  {
+    check_walks(champsim::ptw_builder{}, 0, levels);
   }
 }

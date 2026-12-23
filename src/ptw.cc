@@ -70,15 +70,12 @@ auto PageTableWalker::handle_read(const request_type& handle_pkt, channel_type* 
 {
   const auto asid = champsim::asid_value(handle_pkt.asid);
   const auto root = vmem->get_pte_pa(handle_pkt.cpu, champsim::page_number{}, vmem->pt_levels, asid).first;
-  // A cold walk starts at the root, irrespective of how many optional PSCLs
-  // are enabled. translation_level counts steps remaining *after* this read.
-  pscl_entry walk_init{handle_pkt.address, root, vmem->pt_levels - 1, handle_pkt.cpu, asid};
-  auto offset_level = vmem->pt_levels;
+  // Both the root and a cached child identify the level we are about to read.
+  pscl_entry walk_init{handle_pkt.address, root, vmem->pt_levels, handle_pkt.cpu, asid};
   for (auto& cache : pscl) {
     if (auto hit = cache.check_hit(walk_init); hit.has_value()) {
       walk_init.ptw_addr = hit->ptw_addr;
       walk_init.level = hit->level;
-      offset_level = hit->level;
     }
   }
 
@@ -88,9 +85,10 @@ auto PageTableWalker::handle_read(const request_type& handle_pkt, channel_type* 
   const auto table_index_bits = static_cast<std::size_t>(champsim::lg2(vmem->pte_page_size.count()));
   champsim::address_slice walk_offset{
       champsim::dynamic_extent{champsim::data::bits{champsim::lg2(pte_entry::byte_multiple)}, table_index_bits},
-      vmem->get_offset(handle_pkt.address, offset_level)};
+      vmem->get_offset(handle_pkt.address, walk_init.level)};
 
-  mshr_type fwd_mshr{handle_pkt, walk_init.level};
+  // translation_level counts the steps remaining *after* this read.
+  mshr_type fwd_mshr{handle_pkt, walk_init.level - 1};
   fwd_mshr.address = champsim::address{champsim::splice(walk_init.ptw_addr, walk_offset)};
   fwd_mshr.v_address = handle_pkt.address;
   if (handle_pkt.response_requested) {
