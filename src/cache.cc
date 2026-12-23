@@ -171,6 +171,7 @@ auto CACHE::fill_block(fill_type fill, uint32_t metadata) -> BLOCK
   CACHE::BLOCK to_fill;
   to_fill.valid = true;
   to_fill.prefetch = fill.prefetch_from_this;
+  to_fill.page_table = fill.type == access_type::TRANSLATION;
   to_fill.dirty = fill.pending_write && !fill.publish_store;
   to_fill.address = fill.address;
   to_fill.v_address = fill.v_address;
@@ -860,11 +861,11 @@ uint64_t CACHE::get_way(uint64_t address, uint64_t /*unused set index*/) const
 }
 // LCOV_EXCL_STOP
 
-void CACHE::retain_warmup_lines(unsigned percent)
+void CACHE::retain_warmup_lines(unsigned percent, unsigned pte_percent)
 {
-  if (percent > 100)
+  if (percent > 100 || pte_percent > 100)
     throw std::invalid_argument{"warmup retention must be in [0,100]"};
-  if (vmem != nullptr || perfect || percent == 100)
+  if (vmem != nullptr || perfect || (percent == 100 && pte_percent == 100))
     return;
 
   // Sample by physical block, not by set, way, CPU or iteration order. All
@@ -875,7 +876,7 @@ void CACHE::retain_warmup_lines(unsigned percent)
       continue;
     const auto id = champsim::block_number{line.address}.to<uint64_t>();
     const auto bucket = ((id * 0x9e3779b97f4a7c15ULL) >> 32) * 100 >> 32;
-    if (bucket >= percent) {
+    if (bucket >= (line.page_table ? pte_percent : percent)) {
       if (directory)
         directory->evict(line.address, directory_cpu, directory_level);
       line.valid = false;

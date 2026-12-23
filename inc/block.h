@@ -35,6 +35,7 @@ struct cache_block {
   // physically tagged, so aliases and shared frames hit a common line.
   uint32_t cpu = 0;
   uint8_t asid[2] = {0xff, 0xff};
+  bool page_table = false;
 };
 } // namespace champsim
 

@@ -230,9 +230,9 @@ std::vector<phase_stats> main(environment& env, std::vector<phase_info>& phases,
   std::vector<phase_stats> results;
   bool warmed = false;
   for (auto phase : phases) {
-    if (warmed && !phase.is_warmup && knobs.warmup_retention_pct < 100) {
+    if (warmed && !phase.is_warmup && (knobs.warmup_retention_pct < 100 || knobs.warmup_pte_retention_pct < 100)) {
       for (CACHE& cache : env.cache_view())
-        cache.retain_warmup_lines(knobs.warmup_retention_pct);
+        cache.retain_warmup_lines(knobs.warmup_retention_pct, knobs.warmup_pte_retention_pct);
     }
     warmed = phase.is_warmup && phase.length > 0;
     // call event listeners

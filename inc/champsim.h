@@ -49,6 +49,7 @@ struct simulation_knobs {
   uint64_t livelock_period{10000000};
   // Approximate clean-line residency across the warmup-to-ROI boundary.
   unsigned warmup_retention_pct{100};
+  unsigned warmup_pte_retention_pct{100};
 };
 
 #ifdef DEBUG_PRINT

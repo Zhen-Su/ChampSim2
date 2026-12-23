@@ -167,6 +167,29 @@ TEST_CASE_METHOD(coherent_pair, "Warmup retention is deterministic across copies
   CHECK(std::none_of(first.block.begin() + 1, first.block.end(), [](const auto& line) { return line.valid; }));
 }
 
+TEST_CASE_METHOD(coherent_pair, "Warmup can retain page table lines separately from ordinary data", "[cache][warmup]")
+{
+  auto& cache = env.l1[0];
+  REQUIRE_THROWS_AS(cache.retain_warmup_lines(100, 101), std::invalid_argument);
+  env.issue(access_packet(0, access_type::LOAD));
+  auto translation = access_packet(0, access_type::TRANSLATION, false, champsim::address{0x6880});
+  translation.response_requested = true;
+  env.issue(translation);
+  const auto has_pte = [](const CACHE& c) {
+    return std::any_of(c.block.begin(), c.block.end(), [](const auto& line) { return line.valid && line.page_table; });
+  };
+  REQUIRE(has_pte(cache));
+  REQUIRE(has_pte(env.l2[0]));
+  cache.retain_warmup_lines(0, 100);
+  CHECK_FALSE(line_present(cache));
+  CHECK(has_pte(cache));
+  env.l2[0].retain_warmup_lines(100, 0);
+  CHECK(line_present(env.l2[0]));
+  CHECK_FALSE(has_pte(env.l2[0]));
+  cache.retain_warmup_lines(0);
+  CHECK_FALSE(has_pte(cache));
+}
+
 TEST_CASE_METHOD(coherent_pair, "Discarded warmup copies no longer require invalidation", "[coherence][warmup]")
 {
   env.issue(access_packet(0, access_type::LOAD));
