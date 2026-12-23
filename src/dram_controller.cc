@@ -30,6 +30,20 @@
 
 namespace
 {
+champsim::chrono::clock::duration refresh_interval(champsim::chrono::microseconds period, std::size_t refreshes)
+{
+  using duration = champsim::chrono::clock::duration;
+  if (period.count() <= 0 || period > std::chrono::duration_cast<champsim::chrono::microseconds>(duration::max()))
+    throw std::invalid_argument{"DRAM refresh period is outside the simulation clock range"};
+
+  // Divide in simulator ticks. In whole microseconds, 32 ms / 8192 would
+  // truncate from 3,906,250 ps to 3,000,000 ps.
+  const duration ticks{period};
+  if (refreshes == 0 || refreshes > static_cast<uint64_t>(ticks.count()))
+    throw std::invalid_argument{"DRAM refresh interval must be at least one simulation tick"};
+  return ticks / static_cast<duration::rep>(refreshes);
+}
+
 std::size_t prefetch_size_for_geometry(champsim::data::bytes channel_width, std::size_t channels, std::size_t bankgroups, std::size_t banks,
                                        std::size_t columns, std::size_t ranks, std::size_t rows)
 {
@@ -72,8 +86,8 @@ DRAM_CHANNEL::DRAM_CHANNEL(champsim::chrono::picoseconds dbus_period, champsim::
                            std::size_t t_cas, std::size_t t_ras, champsim::chrono::microseconds refresh_period, std::size_t refreshes_per_period,
                            champsim::data::bytes width, std::size_t rq_size, std::size_t wq_size, DRAM_ADDRESS_MAPPING addr_mapper)
     : champsim::operable(mc_period), address_mapping(addr_mapper), WQ{wq_size}, RQ{rq_size}, channel_width(width),
-      DRAM_ROWS_PER_REFRESH(address_mapping.rows() / refreshes_per_period), tRP(t_rp * mc_period), tRCD(t_rcd * mc_period), tCAS(t_cas * mc_period),
-      tRAS(t_ras * mc_period), tREF(refresh_period / refreshes_per_period),
+      tRP(t_rp * mc_period), tRCD(t_rcd * mc_period), tCAS(t_cas * mc_period), tRAS(t_ras * mc_period),
+      tREF(refresh_interval(refresh_period, refreshes_per_period)),
       tRFC(std::chrono::duration_cast<champsim::chrono::clock::duration>(
           std::sqrt(champsim::data::bits_per_byte * (double)champsim::data::gibibytes{density()}.count()) * mc_period * t_ras)),
       DRAM_DBUS_TURN_AROUND_TIME(tRAS),
@@ -82,6 +96,7 @@ DRAM_CHANNEL::DRAM_CHANNEL(champsim::chrono::picoseconds dbus_period, champsim::
           std::chrono::duration_cast<champsim::chrono::clock::duration>((dbus_period * std::max(address_mapping.prefetch_size / 3, std::size_t{1})))),
       data_bus_period(dbus_period)
 {
+  DRAM_ROWS_PER_REFRESH = address_mapping.rows() / refreshes_per_period;
   request_array_type br(address_mapping.ranks() * address_mapping.banks() * address_mapping.bankgroups());
   bank_request = br;
   active_request = std::end(bank_request);
@@ -195,10 +210,12 @@ long DRAM_CHANNEL::schedule_refresh()
   long progress = {0};
   // check if we reached refresh cycle
 
-  bool schedule_refresh = current_time >= last_refresh + tREF;
+  bool schedule_refresh = current_time - last_refresh >= tREF;
   // if so, record stats
   if (schedule_refresh) {
-    last_refresh = current_time;
+    // A deadline may fall between controller cycles. Do not accumulate the
+    // rounding to the next cycle across successive refreshes.
+    last_refresh += tREF;
     refresh_row += DRAM_ROWS_PER_REFRESH;
     sim_stats.refresh_cycles++;
     if (refresh_row >= address_mapping.rows())

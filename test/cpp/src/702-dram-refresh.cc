@@ -3,6 +3,7 @@
 #include <cfenv>
 #include <cmath>
 #include <map>
+#include <stdexcept>
 
 #include "defaults.hpp"
 #include "dram_controller.h"
@@ -113,7 +114,7 @@ SCENARIO("The memory controller refreshes each bank at the proper rate")
     // test a total of 4 different configurations of refresh periods and refreshes per period
     auto refresh_period = GENERATE(as<champsim::chrono::microseconds>{}, 64000, 32000);
     auto REFRESHES_PER_PERIOD = GENERATE(as<std::size_t>{}, 8192, 16384);
-    const champsim::chrono::picoseconds tREF{refresh_period / REFRESHES_PER_PERIOD};
+    const champsim::chrono::picoseconds tREF = champsim::chrono::picoseconds{refresh_period} / REFRESHES_PER_PERIOD;
 
     MEMORY_CONTROLLER uut{champsim::chrono::picoseconds{312},
                           champsim::chrono::picoseconds{624},
@@ -135,20 +136,27 @@ SCENARIO("The memory controller refreshes each bank at the proper rate")
                           REFRESHES_PER_PERIOD};
     uut.warmup = false;
     uut.channels[0].warmup = false;
+    REQUIRE(uut.channels[0].tREF * REFRESHES_PER_PERIOD == refresh_period);
 
     std::vector<uint64_t> packet_latencies;
 
     WHEN("The memory controller is operated over 40 refresh cycles alongside many accesses to the same column")
     {
       std::vector<bool> refresh_status = refresh_test(&uut, &channel_uut, 40, DRAM_CHANNELS, DRAM_RANKS, DRAM_BANKS, DRAM_COLUMNS, tREF, packet_latencies);
-      THEN("Each bank undergoes refresh according to specified timing") { REQUIRE_THAT(refresh_status, Catch::Matchers::AllTrue()); }
+      THEN("Each bank undergoes refresh according to specified timing")
+      {
+        REQUIRE(uut.channels[0].sim_stats.refresh_cycles == 40);
+        REQUIRE_THAT(refresh_status, Catch::Matchers::AllTrue());
+      }
       THEN("Latency difference between accesses is the refresh time")
       {
+        REQUIRE_FALSE(packet_latencies.empty());
         uint64_t max_latency = *std::max_element(std::begin(packet_latencies), std::end(packet_latencies));
-        uint64_t min_latency = *std::min_element(std::begin(packet_latencies), std::end(packet_latencies));
         champsim::data::gibibytes density = champsim::data::bytes(DRAM_BANKS * DRAM_BANKGROUPS * DRAM_COLUMNS * DRAM_ROWS);
         uint64_t expected_refresh_latency = (uint64_t)std::sqrt((double)density.count() * 8.00) * (std::size_t{52});
-        uint64_t apparent_refresh_latency = max_latency - min_latency;
+        // The first access and a post-refresh access both start with a closed
+        // row. A row hit as baseline would include tRCD in the refresh penalty.
+        uint64_t apparent_refresh_latency = max_latency - packet_latencies.front();
         uint64_t variance = 15; // necessary, because of packet mergers and fr-fcfs scheduling
 
         REQUIRE(apparent_refresh_latency < expected_refresh_latency + variance);
@@ -156,4 +164,19 @@ SCENARIO("The memory controller refreshes each bank at the proper rate")
       }
     }
   }
+}
+
+TEST_CASE("DRAM refresh intervals retain sub-microsecond precision", "[dram]")
+{
+  using champsim::chrono::microseconds;
+  using champsim::chrono::picoseconds;
+  const DRAM_ADDRESS_MAPPING mapping{champsim::data::bytes{8}, 8, 1, 8, 4, 1024, 1, 65536};
+  const auto interval = [&](microseconds period, std::size_t refreshes) {
+    return DRAM_CHANNEL{picoseconds{312}, picoseconds{625}, 24, 24, 24, 52, period, refreshes, champsim::data::bytes{8}, 1, 1, mapping}.tREF;
+  };
+  CHECK(interval(microseconds{32000}, 8192) == picoseconds{3'906'250});
+  CHECK(interval(microseconds{1}, 2) == picoseconds{500'000});
+  CHECK_THROWS_AS(interval(microseconds{32000}, 0), std::invalid_argument);
+  CHECK_THROWS_AS(interval(microseconds{1}, 1'000'001), std::invalid_argument);
+  CHECK_THROWS_AS(interval(microseconds::max(), 8192), std::invalid_argument);
 }
