@@ -1,5 +1,8 @@
 # AArch64 calibration and independent workload checks
 
+See the [follow-up measurements](kunpeng-p0/README.md) for L1D miss accounting,
+four-node placement, paired workload checks and bandwidth sweeps.
+
 [configs/kunpeng.toml](../configs/kunpeng.toml) is an experimental
 single-core profile for the default hierarchy. It combines on-core PMU
 measurements with the reported L1 and L2 geometry of one HiSilicon system

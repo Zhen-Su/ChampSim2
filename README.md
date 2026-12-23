@@ -12,6 +12,7 @@ ChampSim2 用程序执行时记录的指令流（trace）模拟处理器微架�
 | 已经有 `.champsim2.zst` | [直接回放 v2 trace](#replay) |
 | 采集自己的 ARM64 程序 | [QEMU 采集与转换](#capture) |
 | 对比鲲鹏真机和模拟器 | [硬件校准与独立负载验证](#kunpeng) |
+| 查看校准误差和测量明细 | [鲲鹏 P0 验证报告与数据](docs/kunpeng-p0/README.md) |
 | 比较本地、同插槽和跨插槽访存 | [NUMA 页放置、节点带宽与鲲鹏测量](docs/numa.md) |
 | 研究多核共享写、核间传输和伪共享 | [缓存一致性时序与鲲鹏测量](docs/coherence.md) |
 | 修改 CPU、缓存或预测器 | [架构图和代码入口](#architecture) · [选择配置方式](#configuration) |
@@ -149,6 +150,7 @@ python3 tracer/qemu/scripts/convert_run.py "$capture" \
 
 - 使用鲲鹏配置前，确认采用 4 KiB 页，且有效的客体 RAM 物理地址都低于配置中的 2 GiB 分界。其他地址布局请先调整 [物理地址分区](docs/arm64-trace-sharing.md#optional-address-partition)。
 - [硬件校准工具](tools/arm64-calibration/README.md) 用 32 组微基准估计执行延迟和吞吐率。[独立负载验证](docs/kunpeng.md) 用同一份可执行文件对比真机和模拟器，并分开报告冷启动与预热结果。
+- [P0 报告与 CSV](docs/kunpeng-p0/README.md) 包含[预取与缓存缺失分析](tools/arm64-experiments/CACHE.md)、[多核配置与批量回放](tools/autochamp/README.md#kunpeng-multicore)、[单核与双核真机对照](tools/arm64-experiments/parallel/README.md)和[带宽测量](tools/bandwidth/README.md)。跨插槽伪共享的模拟代价偏高，引用结果时请同时报告真机基线和误差。
 - 当前模型保留默认末级缓存，尚未复现该机器的 128 B 末级缓存行。微基准拟合误差不能代表应用误差，尤其要检查缓存未命中率和预热条件。
 
 <a id="architecture"></a>
