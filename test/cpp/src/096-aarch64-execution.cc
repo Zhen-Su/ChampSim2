@@ -30,7 +30,8 @@ TEST_CASE("AArch64 execution timing defaults to a bypass and advertises every kn
   CHECK(model.latency(udiv, false) == 0);
   CHECK(model.issue(udiv, 0, false));
   CHECK(model.issue(udiv, 0, false));
-  CHECK(cfg.consulted().size() == 49); // four controls, six base groups and nine optional subgroups
+  CHECK(model.store_forward_latency() == 0);
+  CHECK(cfg.consulted().size() == 50); // five controls, six base groups and nine optional subgroups
 }
 
 TEST_CASE_METHOD(arm_execution, "AArch64 execution uses independent latency settings for all six groups")
@@ -187,7 +188,8 @@ TEST_CASE_METHOD(arm_execution, "AArch64 execution rejects impossible reservatio
 {
   const auto invalid =
       GENERATE("pair_agu_cost=0", "pair_agu_cost=3", "agu.ports=1", "simd.ports=0", "fp.latency=0", "integer.initiation_interval=-1", "multiply.ports=65536",
-               "divide.initiation_interval=0", "fp_simd_ports=-1", "fp_divide.initiation_interval=8", "simd_fma.latency=0", "simd_sqrt.ports=65536");
+               "divide.initiation_interval=0", "fp_simd_ports=-1", "fp_divide.initiation_interval=8", "simd_fma.latency=0", "simd_sqrt.ports=65536",
+               "store_forward_latency=-1");
   CAPTURE(invalid);
   cfg.set(std::string{"ooo_cpu.cpu0.aarch64."} + invalid);
   REQUIRE_THROWS_AS(configure(), std::runtime_error);

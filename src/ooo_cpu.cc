@@ -641,6 +641,7 @@ void O3_CPU::do_memory_scheduling(ooo_model_instr& instr)
       if (sq_it->fetch_issued) { // Store already executed
         if (!load.partial_overlap) {
           load.finish(instr);
+          note_store_forward(instr);
           q_entry->reset();
         }
       } else {
@@ -716,6 +717,14 @@ long O3_CPU::operate_lsq()
   return store_bw.amount_consumed() + load_bw.amount_consumed();
 }
 
+void O3_CPU::note_store_forward(ooo_model_instr& instr) const
+{
+  // Both dispatch and store completion run after the current cycle's ROB
+  // completion check. Multiple forwarded fragments can arrive in parallel.
+  if (!warmup && instr.arm_metadata && arm_execution.store_forward_latency() != 0)
+    instr.arm_forward_start = std::max(instr.arm_forward_start, current_time + clock_period);
+}
+
 void O3_CPU::do_finish_store(const LSQ_ENTRY& sq_entry)
 {
   if constexpr (champsim::debug_print) {
@@ -732,7 +741,8 @@ void O3_CPU::do_finish_store(const LSQ_ENTRY& sq_entry)
     if (dependent->partial_overlap) {
       dependent->producer_id = std::numeric_limits<uint64_t>::max();
     } else {
-      dependent->finish(std::begin(ROB), std::end(ROB));
+      auto& load = dependent->finish(std::begin(ROB), std::end(ROB));
+      note_store_forward(load);
       dependent.reset();
     }
   }
@@ -848,6 +858,11 @@ long O3_CPU::complete_inflight_instruction()
       rob_it->arm_base_destination = -1;
     }
     if (rob_it->executed && !rob_it->completed && (rob_it->ready_time <= current_time) && rob_it->completed_mem_ops == rob_it->num_mem_ops()) {
+      // A forwarded result needs both the load address and the store data.
+      // Keep the independent AGU writeback above on its original schedule.
+      if (rob_it->arm_forward_start != champsim::chrono::clock::time_point{} &&
+          std::max(rob_it->ready_time, rob_it->arm_forward_start) + clock_period * arm_execution.store_forward_latency() > current_time)
+        continue;
       do_complete_execution(*rob_it);
       complete_bw.consume();
     }
@@ -1075,11 +1090,12 @@ LSQ_ENTRY::LSQ_ENTRY(champsim::address addr, champsim::program_ordered<LSQ_ENTRY
 {
 }
 
-void LSQ_ENTRY::finish(std::deque<ooo_model_instr>::iterator begin, std::deque<ooo_model_instr>::iterator end) const
+ooo_model_instr& LSQ_ENTRY::finish(std::deque<ooo_model_instr>::iterator begin, std::deque<ooo_model_instr>::iterator end) const
 {
   auto rob_entry = std::partition_point(begin, end, ooo_model_instr::precedes(this->instr_id));
   CHAMPSIM_ASSERT(rob_entry != end);
   finish(*rob_entry);
+  return *rob_entry;
 }
 
 void LSQ_ENTRY::finish(ooo_model_instr& rob_entry) const

@@ -59,6 +59,7 @@ class execution_model
   std::array<unit, count> units{};
   bool active = false;
   bool overlap_load = false;
+  unsigned forward_latency = 0;
   unsigned pair_agu_cost = 2;
   uint16_t fp_simd_ports = 0;
   uint16_t fp_simd_issued = 0;
@@ -134,6 +135,7 @@ public:
     // Consult all knobs even in a default run so --knobs can enumerate them.
     active = cfg.value<bool>(base + "enabled", false);
     overlap_load = cfg.value<bool>(base + "early_load", false);
+    forward_latency = cfg.value<unsigned>(base + "store_forward_latency", 0);
     pair_agu_cost = cfg.positive_value<unsigned>(base + "pair_agu_cost", 2);
     units[integer] = make_unit("integer", 1, 1, 3);
     units[multiply] = make_unit("multiply", 3, 1, 1);
@@ -170,6 +172,7 @@ public:
 
   [[nodiscard]] bool enabled() const { return active; }
   [[nodiscard]] bool early_load() const { return active && overlap_load; }
+  [[nodiscard]] unsigned store_forward_latency() const { return active ? forward_latency : 0; }
 
   [[nodiscard]] unsigned latency(uint32_t opcode, bool has_memory) const { return active ? units[classify(opcode, has_memory)].latency : 0; }
 

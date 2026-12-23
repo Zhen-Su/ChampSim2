@@ -195,6 +195,109 @@ TEST_CASE_METHOD(memory_core, "A64 store forwarding requires complete coverage b
   }
 }
 
+TEST_CASE_METHOD(memory_core, "A64 forwarding waits for both address and data without delaying base writeback")
+{
+  champsim::runtime_config cfg;
+  cfg.set("test.aarch64.enabled=true");
+  cfg.set("test.aarch64.store_forward_latency=4");
+  core.arm_execution.configure(cfg, "test");
+  const bool data_first = GENERATE(true, false);
+  enqueue(arm_access(0x1000, 0x3000, 8, true));
+  if (data_first) {
+    core.do_finish_store(core.SQ.front());
+    core.SQ.front().fetch_issued = true;
+  }
+  auto raw = arm_access(0x2000, 0x3000, 8);
+  raw.source_registers[0] = 65;
+  raw.destination_registers[0] = 64;
+  raw.destination_registers[1] = 65;
+  auto* meta = raw.source_memory_value[0] + champsim::TRACE_AARCH64_METADATA_OFFSET;
+  meta[0] = 0x20;
+  meta[1] = 0x84;
+  meta[2] = 0x40;
+  meta[3] = 0xf8; // LDR X0, [X1], #8
+  auto& load = enqueue(raw);
+  core.do_init_instruction(load);
+  REQUIRE(load.arm_base_destination == 1);
+  core.do_scheduling(load);
+  if (data_first)
+    core.current_time += 3 * core.clock_period;
+  core.do_execution(load);
+  if (!data_first) {
+    core.current_time += 3 * core.clock_period;
+    core.do_finish_store(core.SQ.front());
+  }
+  REQUIRE(load.completed_mem_ops == 1);
+  REQUIRE_FALSE(core.LQ[0].has_value());
+  // At cycle four the later input becomes visible in both cases.
+  core.current_time += core.clock_period;
+  core.complete_inflight_instruction();
+  CHECK(core.reg_allocator.isValid(load.destination_registers[1]));
+  CHECK_FALSE(core.reg_allocator.isValid(load.destination_registers[0]));
+  core.current_time += 3 * core.clock_period;
+  core.complete_inflight_instruction();
+  CHECK_FALSE(load.completed);
+  core.current_time += core.clock_period;
+  core.complete_inflight_instruction();
+  CHECK(load.completed);
+  CHECK(core.reg_allocator.isValid(load.destination_registers[0]));
+  CHECK(bus.RQ.empty());
+}
+
+TEST_CASE_METHOD(memory_core, "A64 split loads overlap forwarding delays from multiple store fragments")
+{
+  champsim::runtime_config cfg;
+  cfg.set("test.aarch64.enabled=true");
+  cfg.set("test.aarch64.store_forward_latency=4");
+  core.arm_execution.configure(cfg, "test");
+  enqueue(arm_access(0x1038, 0x3038, 16, true));
+  auto& load = enqueue(arm_access(0x1038, 0x3038, 16));
+  core.do_execution(load);
+  REQUIRE(core.SQ.size() == 2);
+  core.do_finish_store(core.SQ[0]);
+  core.current_time += 2 * core.clock_period;
+  core.do_finish_store(core.SQ[1]);
+  REQUIRE(load.completed_mem_ops == 2);
+  core.current_time += 4 * core.clock_period;
+  core.complete_inflight_instruction();
+  CHECK_FALSE(load.completed);
+  core.current_time += core.clock_period;
+  core.complete_inflight_instruction();
+  CHECK(load.completed);
+}
+
+TEST_CASE_METHOD(memory_core, "A64 forwarding latency is opt-in and excludes partial overlaps")
+{
+  champsim::runtime_config cfg;
+  auto raw = arm_access(0x1000, 0x3000, 8);
+  SECTION("Default latency") { cfg.set("test.aarch64.enabled=true"); }
+  SECTION("Disabled execution model") { cfg.set("test.aarch64.store_forward_latency=4"); }
+  SECTION("Warmup") {
+    cfg.set("test.aarch64.enabled=true");
+    cfg.set("test.aarch64.store_forward_latency=4");
+    core.warmup = true;
+  }
+  SECTION("Missing opcode") {
+    cfg.set("test.aarch64.enabled=true");
+    cfg.set("test.aarch64.store_forward_latency=4");
+    raw.reserved[1] = champsim::TRACE_FEATURE_AARCH64;
+  }
+  SECTION("Only part of the load is covered") {
+    cfg.set("test.aarch64.enabled=true");
+    cfg.set("test.aarch64.store_forward_latency=4");
+    raw.source_memory_size[0] = 16;
+  }
+  core.arm_execution.configure(cfg, "test");
+  enqueue(arm_access(0x1000, 0x3000, 8, true));
+  auto& load = enqueue(raw);
+  core.do_execution(load);
+  core.do_finish_store(core.SQ.front());
+  CHECK(load.arm_forward_start == champsim::chrono::clock::time_point{});
+  core.current_time += core.clock_period;
+  core.complete_inflight_instruction();
+  CHECK(load.completed == (raw.source_memory_size[0] == 8));
+}
+
 TEST_CASE_METHOD(memory_core, "A64 metadata preserves zero addresses, ASIDs, extra operands and device attributes")
 {
   auto rec = arm_access(0, 0, 8);

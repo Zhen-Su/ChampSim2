@@ -99,6 +99,7 @@ struct program_ordered {
 struct ooo_model_instr : champsim::program_ordered<ooo_model_instr> {
   champsim::address ip{};
   champsim::chrono::clock::time_point ready_time{};
+  champsim::chrono::clock::time_point arm_forward_start{};
 
   bool is_branch = false;
   bool is_aarch64 = false;
