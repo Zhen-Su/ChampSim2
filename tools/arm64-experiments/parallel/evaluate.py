@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Replay a captured workload with native page placement and compare user PMU counters."""
+import argparse
+import csv
+import json
+from pathlib import Path
+import re
+from statistics import median
+import subprocess
+import sys
+import tomllib
+
+from native import sha256
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'tools/autochamp'))
+from multicore import expand  # noqa: E402
+
+
+def check(condition, msg):
+    if not condition:
+        raise ValueError(msg)
+
+
+def read_csv(path):
+    with path.open(newline='') as stream:
+        return list(csv.DictReader(stream))
+
+
+def validate(capture, native):
+    info = json.loads((capture / 'capture.json').read_text())
+    meta = json.loads((native / 'native.json').read_text())
+    check(all(meta.get(k) == v for k, v in info.items()), 'workload or binary mismatch')
+    cores = info['cpus']
+    check(cores in (1, 2) and len(set(meta['cpus_native'])) == len(meta['cpus_native']) == cores, 'bad CPU list')
+    check(meta['page_bytes'] == info['kernel_page_bytes'] == 4096, 'expected matching 4 KiB base pages')
+    manifest = capture / 'results/manifest.json'
+    check(meta['manifest_sha256'] == sha256(manifest) and meta['csv_sha256'] == sha256(native / 'native.csv'),
+          'native data or manifest changed')
+    doc = json.loads(manifest.read_text())
+    segments = sorted(doc['segments'], key=lambda s: s['vcpu'])
+    check(doc['trace_version'] == 2 and doc['capture_log'] and [s['vcpu'] for s in segments] == list(range(cores)),
+          'expected exactly one v2 capture per worker')
+    guest = read_csv(capture / 'guest.csv')
+    check(len(guest) == cores and 3 <= meta['samples'] <= 15, 'unexpected sample count')
+    paths, counts = [], []
+    combined = 0
+    for idx, (seg, row) in enumerate(zip(segments, guest)):
+        path = capture / 'results' / f'trace_vcpu{idx}.champsim2.zst'
+        check(seg['output'] == path.name and seg['output_sha256'] == sha256(path), 'trace digest mismatch')
+        check(seg['written_records'] == seg['raw_records'] == seg['user'] > 0 and not seg['kernel']
+              and not seg['decode_failures'] and not seg['unresolved_branches'], 'bad user-only trace')
+        check(int(row['worker']) == idx == int(row['cpu']) and row['workload'] == info['workload']
+              and int(row['steps']) == info['steps'] and int(row['kib']) == info['kib'], 'guest parameters differ')
+        combined = (combined * 1000003 + int(row['checksum'])) % (1 << 64)
+        counts.append(seg['written_records'])
+        paths.append(path.resolve())
+    lines = (capture / 'console.log').read_text(errors='replace')
+    check(re.findall(r'^guest checksum=(\d+)\r?$', lines, re.M) == [str(combined)], 'guest checksum mismatch')
+    rows = read_csv(native / 'native.csv')
+    check(len(rows) == meta['samples'] * cores, 'incomplete PMU samples')
+    nodes = [int(r['cpu_node']) for r in rows[:cores]]
+    home = int(rows[0]['memory_node'])
+    placement = {}
+    for cpu, node in zip([*meta['cpus_native'], meta['memory_cpu']], [*nodes, home]):
+        check(node >= 0 and placement.setdefault(cpu, node) == node, 'inconsistent CPU and memory nodes')
+    rounds = []
+    for sample in range(meta['samples']):
+        group = rows[sample * cores:(sample + 1) * cores]
+        for i, row in enumerate(group):
+            check((int(row['sample']), int(row['worker'])) == (sample, i), 'missing or reordered workers')
+            check(all(row[k] == guest[i][k] for k in ('workload', 'kib', 'steps', 'checksum')), 'different work or output')
+            check(int(row['cpu']) == meta['cpus_native'][i] and int(row['cpu_node']) == nodes[i]
+                  and int(row['memory_cpu']) == meta['memory_cpu'] and int(row['memory_node']) == home, 'placement changed')
+            # Marker instructions and PMU start/stop take different paths.
+            check(int(row['cycles']) > 0 and int(row['instructions']) > 0
+                  and abs(int(row['instructions']) - counts[i]) <= 128, 'PMU and guest instruction windows differ')
+        start, stop = ([int(r[k]) for r in group] for k in ('start_ns', 'end_ns'))
+        check(min(stop) > max(start), 'native workers did not overlap')
+        elapsed = max(stop) - min(start)
+        cycles = [int(r['cycles']) for r in group]
+        ins = [int(r['instructions']) for r in group]
+        rounds.append(dict(cycles=max(cycles), instructions=sum(ins), ipc=sum(ins) / max(cycles),
+                           elapsed_ns=elapsed, mips=1000 * sum(ins) / elapsed,
+                           overlap_pct=100 * (min(stop) - max(start)) / elapsed))
+    return meta, nodes, home, counts, paths, rows, rounds
+
+
+def error(value, base):
+    return round(100 * (value / base - 1), 4)
+
+
+def check_run(doc, cmd, traces, mapping, home):
+    m, cfg = doc['meta'], doc['config']
+    check(m['num_cpus'] == len(traces) and m['no_repeat'] and m['warmup_instructions'] == 0
+          and m['trace_version'] == 2, 'unexpected simulation window')
+    check(m['command_line'] == ' '.join(map(str, cmd)), 'different simulation command')
+    check(doc['phase']['simulation']['trace'] == {f'cpu{i}': str(t) for i, t in enumerate(traces)},
+          'unexpected per-core trace ordering')
+    numa = cfg['numa']
+    check(numa['enabled'] and str(numa['cpu_to_node']) == mapping and numa['memory_policy'] == 'fixed'
+          and numa['fixed_node'] == home, 'unexpected NUMA placement')
+    check(cfg['vmem']['pte_page_size'] == 4096, 'unexpected simulated page size')
+    check(len(traces) == 1 or cfg['coherence']['enabled'], 'expected coherence timing on multiple cores')
+
+
+def evaluate(args):
+    meta, nodes, home, counts, traces, samples, rounds = validate(args.capture, args.native)
+    cores = len(nodes)
+    out = args.output.resolve()
+    profile = tomllib.loads(args.profile.read_text())
+    topology = tomllib.loads(args.numa.read_text())['numa']
+    check(topology['enabled'] and 0 <= home < topology['nodes'], 'native memory node outside the simulated topology')
+    mapping = ','.join(map(str, nodes))
+    config = expand(profile, cores, mapping, topology['nodes'])
+    if args.livelock_period is not None:
+        check(args.livelock_period > 0, 'livelock period must be positive')
+    out.mkdir(parents=True, exist_ok=False)
+    (out / 'cores.toml').write_text(config)
+    cmd = [args.binary.resolve(), '--config', out / 'cores.toml', '--config', args.numa.resolve()]
+    if cores > 1:
+        cmd.extend(['--config', args.coherence.resolve()])
+    if args.livelock_period is not None:
+        cmd.extend(['--set', f'sim.livelock_period={args.livelock_period}'])
+    cmd.extend(['--set', f'numa.cpu_to_node={mapping}', '--set', 'numa.memory_policy=fixed',
+                '--set', f'numa.fixed_node={home}', '--trace-version', '2', '--no-repeat',
+                '-w', '0', '--toml', out / 'stats.toml', '--', *traces])
+    with (out / 'simulation.log').open('wb') as stream:
+        subprocess.run(cmd, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=args.timeout)
+    doc = tomllib.loads((out / 'stats.toml').read_text())
+    m, roi = doc['meta'], doc['phase']['simulation']['roi']
+    check_run(doc, cmd, traces, mapping, home)
+    cycles, per_core, periods = [], [], []
+    for i, n in enumerate(counts):
+        key = f'cpu{i}'
+        core = roi['core'][key]
+        arm = core['aarch64']
+        check(core['instructions'] == arm['user'] == arm['opcode_records'] == n
+              and not arm['fallback_fragments'] and not arm['unresolved_branches']
+              and not m['trace_reopens'][key], f'{key} did not replay the exact physical user window')
+        periods.append(int(1_000_000 / doc['config']['ooo_cpu'][key]['frequency']))
+        cycles.append(core['cycles'])
+        hw = samples[i::cores]
+        native_ipc = median(int(r['instructions']) / int(r['cycles']) for r in hw)
+        sim_ipc = n / core['cycles']
+        per_core.append(dict(cpu=i, native_cpu=meta['cpus_native'][i], node=nodes[i], checksum=hw[0]['checksum'],
+                             native_instructions=median(int(r['instructions']) for r in hw),
+                             sim_instructions=n, native_cycles=median(int(r['cycles']) for r in hw),
+                             sim_cycles=core['cycles'], native_ipc=native_ipc, sim_ipc=sim_ipc,
+                             ipc_error_pct=error(sim_ipc, native_ipc)))
+    check(min(periods) == max(periods) > 0, 'requires identical simulated clocks')
+    ipc = sum(counts) / max(cycles)
+    elapsed = max(cycles) * periods[0] / 1000
+    native_ipc = median(r['ipc'] for r in rounds)
+    native_cycles = median(r['cycles'] for r in rounds)
+    native_ns = median(r['elapsed_ns'] for r in rounds)
+    variation = 100 * median(abs(r['cycles'] - native_cycles) for r in rounds) / native_cycles
+    overlap = min(r['overlap_pct'] for r in rounds)
+    warnings = []
+    if variation > 10:
+        warnings.append('variable_cycles')
+    if overlap < 50:
+        warnings.append('low_overlap')
+    row = dict(workload=meta['workload'], kib=meta['kib'], steps=meta['steps'], cores=cores, cpu_nodes=mapping,
+               home=home, samples=len(rounds), native_cycles=native_cycles, cycle_mad_pct=round(variation, 3),
+               native_first_cycles=rounds[0]['cycles'], native_later_cycles=median(r['cycles'] for r in rounds[1:]),
+               sim_warmup=0, warnings='|'.join(warnings),
+               sim_cycles=max(cycles), cycle_error_pct=error(max(cycles), native_cycles),
+               native_ipc=native_ipc, sim_ipc=ipc, ipc_error_pct=error(ipc, native_ipc),
+               native_ns=native_ns, sim_ns=elapsed, ns_error_pct=error(elapsed, native_ns),
+               native_mips=median(r['mips'] for r in rounds), sim_mips=1000 * sum(counts) / elapsed,
+               min_overlap_pct=overlap, local_requests=roi['numa']['local_requests'],
+               remote_requests=roi['numa']['remote_requests'])
+    for key in ('transfers', 'remote_transfers', 'ownership_changes', 'false_sharing_candidates', 'remote_bytes'):
+        row[key] = roi['coherence'][key] if cores > 1 else None
+    for name, records in [('cores', per_core), ('rounds', rounds), ('summary', [row])]:
+        with (out / (name + '.csv')).open('x', newline='') as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(records[0]))
+            writer.writeheader()
+            writer.writerows(records)
+    print(out / 'summary.csv')
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('capture', type=Path)
+    p.add_argument('native', type=Path)
+    p.add_argument('--binary', type=Path, default=ROOT / 'bin/champsim')
+    p.add_argument('--profile', type=Path, default=ROOT / 'configs/kunpeng.toml')
+    p.add_argument('--numa', type=Path, default=ROOT / 'configs/kunpeng-numa.toml')
+    p.add_argument('--coherence', type=Path, default=ROOT / 'configs/kunpeng-coherence.toml')
+    p.add_argument('--timeout', type=int, default=300)
+    p.add_argument('--livelock-period', type=int, help='allow longer IPC windows for dependent memory chains')
+    p.add_argument('-o', '--output', required=True, type=Path)
+    try:
+        evaluate(p.parse_args())
+    except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as exc:
+        p.exit(1, f'evaluation failed: {exc}\n')

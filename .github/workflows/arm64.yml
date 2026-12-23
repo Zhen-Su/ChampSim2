@@ -57,6 +57,10 @@ jobs:
           python3 -m unittest discover -s tracer/qemu/scripts/tests
           python3 -m unittest discover -s tools/autochamp
           python3 -m unittest discover -s tools/arm64-experiments
+          python3 -m unittest discover -s tools/arm64-experiments/parallel
+          python3 -m unittest discover -s tools/bandwidth
+          aarch64-linux-gnu-gcc -std=c11 -O3 -Wall -Wextra -Werror -march=armv8-a -static \
+            -no-pie -pthread tools/arm64-experiments/parallel/parallel.c -o /tmp/parallel-bench
           python3 -m unittest discover -s tools/numa
           python3 -m unittest discover -s tools/coherence
           aarch64-linux-gnu-gcc -std=c11 -O3 -Wall -Wextra -Werror -march=armv8-a -static \

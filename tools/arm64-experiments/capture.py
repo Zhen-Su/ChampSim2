@@ -70,13 +70,21 @@ def capture(args):
            '-kernel', args.kernel.resolve(), '-initrd', out / 'initrd', '-no-reboot',
            '-append', 'console=ttyAMA0 rdinit=/init quiet nokaslr',
            '-plugin', f'{QEMU}/plugin/champsim_tracer.so,outdir={out},vcpus=0,roi=markers,capture_asid=on,arch=aarch64']
+    log = boot(cmd, out, args.timeout)
+    subprocess.run([sys.executable, QEMU / 'scripts/convert_run.py', out, '--log', log,
+                    '--compression-level', str(args.compression_level), '-o', out / 'results'], check=True)
+    print('Run the same query ELF on the target:', binary)
+
+
+def boot(cmd, out, timeout):
+    """Stop the guest after its complete checksum line and flush the plugin."""
     log = out / 'qemu.log'
     console = bytearray()
     with selectors.DefaultSelector() as sel, log.open('wb') as stream:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stream)
         try:
             sel.register(proc.stdout, selectors.EVENT_READ)
-            deadline = time.monotonic() + args.timeout
+            deadline = time.monotonic() + timeout
             while not re.search(rb'guest checksum=\d+\r?\n', console):
                 if not sel.select(max(0, deadline - time.monotonic())):
                     raise TimeoutError('guest checksum timeout')
@@ -98,9 +106,7 @@ def capture(args):
                 raise
     if 'ROI complete' not in log.read_text(errors='replace'):
         raise RuntimeError(f'incomplete capture, see {log}')
-    subprocess.run([sys.executable, QEMU / 'scripts/convert_run.py', out, '--log', log,
-                    '--compression-level', str(args.compression_level), '-o', out / 'results'], check=True)
-    print('Run the same query ELF on the target:', binary)
+    return log
 
 
 if __name__ == '__main__':
