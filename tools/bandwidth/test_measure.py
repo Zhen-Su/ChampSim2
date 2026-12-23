@@ -16,6 +16,17 @@ class Placements(unittest.TestCase):
         self.assertEqual(plan([0], [2], [1], 'all', 2, self.info, {0}),
                          [('read', 0, 0, 0, 1), ('c2c', 0, 0, 0, 1)])
 
+    def test_memory_only_can_use_the_entire_worker_budget(self):
+        info = {c: dict(node=0, siblings=[c]) for c in range(17)}
+        cpus = list(range(16))
+        self.assertEqual(plan(cpus, [], [16], 'memory', 16, info, {0}), [('read', 0, 0, 0, 16)])
+        with self.assertRaises(ValueError):
+            plan(cpus, [], [16], 'memory', 15, info, {0})
+        with self.assertRaises(ValueError):
+            plan(cpus + [16], [], [16], 'memory', 16, info, {0})
+        with self.assertRaises(ValueError):
+            plan(cpus, [16], [1], 'c2c', 16, info, {0})
+
     def test_reject_unsafe_placements(self):
         for sender, peer, limit, nodes in [([0], [1], 2, {0}), ([0], [0], 2, {0}), ([0], [8], 1, {0, 1}),
                                            ([0], [8], 2, {0}), ([0], [8, 2], 2, {0, 1}), ([0], [99], 2, {0}),

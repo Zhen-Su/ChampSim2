@@ -181,7 +181,7 @@ int main(int argc, char **argv)
   int touch = number(argv[3], 0, 1048575), mib = number(argv[4], 8, 512);
   samples = number(argv[5], 1, 9);
   rounds = number(argv[6], 0, 8192); /* 0 = sequential read */
-  int n = number(argv[7], 1, MAX_PAIRS), active = rounds ? 2 * n : n;
+  int n = number(argv[7], 1, rounds ? MAX_PAIRS : 2 * MAX_PAIRS), active = rounds ? 2 * n : n;
   if (argc != 8 + active)
     fail("unexpected CPU list");
   alarm(20);

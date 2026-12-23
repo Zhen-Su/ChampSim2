@@ -39,8 +39,9 @@ def cpu_info(cpu):
 
 
 def plan(cpus, peers, levels, mode, limit, info, allowed_nodes):
-    if not 1 <= len(cpus) <= 8 or len(peers) > 8:
-        raise ValueError('supply 1..8 CPUs in each group')
+    max_sources = 16 if mode == 'memory' else 8
+    if not 1 <= len(cpus) <= max_sources or len(peers) > 8:
+        raise ValueError(f'supply 1..{max_sources} source CPUs and up to 8 peers')
     if not levels or levels != sorted(set(levels)) or not 1 <= levels[0] <= levels[-1] <= len(cpus):
         raise ValueError('--threads must be increasing and fit the source CPU list')
     if mode != 'memory' and len(peers) < levels[-1]:
