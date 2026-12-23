@@ -17,8 +17,22 @@ commercial SKU or reproduce a whole server.
 ## What the profile changes
 
 - L1I and L1D are 64 KiB, four-way caches. The unified L2 is 1,280 KiB
-  and ten-way. The reported LLC uses 128-byte lines. The model keeps its
-  default LLC because this hierarchy uses one 64-byte block size.
+  and ten-way. The host reports 56 MiB per node with 128-byte lines and
+  28 ways. The simulator uses a single 56 MiB LLC with 32,768 sets, 28 ways
+  and independent 64-byte blocks. It cannot capture a 128-byte fill, a
+  per-node slice or other users competing for that capacity. The 48-cycle
+  latency is split between tag lookup and fill. An additional 46 cycles
+  (`cache.llc.hit_return_latency`, zero without this profile) delay data
+  returned by hits only. This effective value came from independent
+  dependent-load loops and includes unmodeled host contention.
+- The user windows start after pages have been touched. The profile sets
+  `vmem.minor_fault_penalty=0` while retaining TLB misses and page walks.
+  Override this setting when the trace needs synthetic first-touch faults.
+- Logical instructions with a nonzero register shift use two cycles and
+  share the normal integer ports. Without the profile their latency follows
+  the integer unit unless `aarch64.logical_shifted.latency` is set.
+  [Cross-checks and limitations](kunpeng-fidelity/README.md) cover the
+  arithmetic chains, cache settings and warmup experiments.
 - Integer, scalar FP, vector and load timings come from the
   [32 calibration cases](../tools/arm64-calibration/README.md). Effective
   issue rates and load overlap can represent several physical designs.

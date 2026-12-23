@@ -75,6 +75,32 @@ cat "$out/comparison/summary.csv"
 
 汇总 IPC 用每轮总指令数除以该轮最长的线程计数周期，再对各轮取中位数。若周期的中位绝对偏差超过中位数的 10%，标记 `variable_cycles`。任一轮的共同执行时间低于总窗口的 50%，标记 `low_overlap`。这些标记用于提示复测，数据仍然保留。原生只控制数据缓冲的放置，模拟器会把全部页固定到同一节点。查看[实测对照和限制](../../../docs/kunpeng-p0/README.md)。
 
+## 区分首次与重复访问
+
+`evaluate.py` 默认直接回放一次。对每核记录数相同的重复负载，指定 `--warmup-passes 1` 会在新输出目录拼接两份压缩帧，第一份预热，第二份计时。原文件保持不变。脚本核对实际退休指令数、每核完整用户区间与零次重开。`native_cycles` 仍取所有轮次的中位数。另看 `native_first_cycles` 和 `native_later_cycles`，分别是首轮和其余轮次的中位数对应的周期，双核先在每轮取两核周期的最大值。
+
+模拟器默认保留全部预热内容。设置 `sim.warmup_retention_pct` 为 0 到 100 的整数，可以在计时开始前按物理块号确定性地保留部分干净缓存行。各层和各核对同一个块的选择一致。脏行、TLB、在途事务及预测器不会被清空。取 0 仍与冷启动不同。部分保留只在非零预热时有效。
+
+需要估计保留比例时，在鲲鹏上单独编译读未命中探针，并用相同节点放置、独立步数采集。示例使用单核和本地内存，CPU 号按实际拓扑修改。另选新的输出目录，保留原始采集程序与校验文件。
+
+```bash
+set -e
+tool=tools/arm64-experiments/parallel
+p=$(mktemp -d)
+gcc -std=c11 -O3 -Wall -Wextra -Werror -no-pie -pthread -march=armv8-a \
+  -DCHAMPSIM_PMU_LL "$tool/parallel.c" -o "$p/probe"
+for steps in 6144 10240; do
+  nice -n 19 "$p/probe" native lookup 44 44 65536 "$steps" 9 > "$p/$steps.csv"
+done
+setting=$(python3 "$tool/residency.py" "$p/6144.csv" "$p/10240.csv")
+python3 "$tool/evaluate.py" "$data/suite/smalllookup1" "$data/samples/smalllookup1-44" \
+  --binary "$sim1" --warmup-passes 1 --set "$setting" -o "$p/repeat"
+```
+
+探针要求两个辅助计数器均可用。脚本对每轮的 `ll_read_misses` 跨线程求和，计算相对首轮的后续中位降幅，跨文件取中位数、四舍五入并限制在 0 至 100。该比例只是可复现的近似值，受翻译、共享资源和计数器定义影响。每组文件必须有相同的访问类型、工作集大小和节点放置。不要用待评分的周期反推参数。
+
+若独立的指针链已确认超过私有缓存且稳定命中 LLC，可额外给 `residency.py` 传入 `--hit-baseline N`。N 是同配置下把 `cache.llc.hit_return_latency` 置零后实测的模拟热链每步周期。此时输出两行，各用一个 `--set` 传入。大于 LLC 的链或有大量内存访问的情况不适合推算命中返回时间。参考[本次校准的适用范围](../../../docs/kunpeng-fidelity/README.md)。
+
 ## 判读结果
 
 同一次采集的两条 trace 必须按工作线程顺序传入。比较 `packed` 和 `split` 时，两次实验的 CPU、内存节点和步数应相同。`summary.csv` 还会输出合并写次数、失效冲突导致的转发等待次数和等待皮秒数。参见[新版伪共享与 NUMA 精度对照](../../../docs/kunpeng-accuracy/README.md)。

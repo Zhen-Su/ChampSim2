@@ -1,12 +1,15 @@
 # Single-core A64 experiment profile. See docs/kunpeng.md.
 # Measured on one HiSilicon CPU, MIDR 0x480fd020. No claim of SKU equivalence.
-# Measured L1 and L2 geometry, default LLC (hardware has 128-byte lines).
+# Measured L1 and L2 geometry, one node's LLC capacity in 64-byte blocks.
 # Use with a 4 KiB build. All guest PAs must fit below the partition boundary.
 # For a larger VM, raise synthetic_base and ensure sufficient DRAM capacity.
 [vmem]
 pte_page_size = 4096
 num_levels = 4
 synthetic_base = 2147483648
+# The reference user traces use pre-touched mappings. Keep the page walks,
+# but do not charge a synthetic OS fault on first sight of each guest page.
+minor_fault_penalty = 0
 
 # Long dependent loads on the reference host measured ~2.89 cycles/ns.
 # Use one clock domain for the core, private caches, TLBs and page walker.
@@ -21,7 +24,15 @@ frequency = 2900
 frequency = 2900
 
 [cache.llc]
+# 56 MiB per node on the host (16384 sets of 28 x 128 B). The simulator
+# has a single shared LLC, with two independent 64 B blocks per host line.
+sets = 32768
+ways = 28
 frequency = 2900
+# Effective total latency, split equally between lookup and fill.
+latency = 48
+# Incremental response path for a hit, independent of the DRAM miss path.
+hit_return_latency = 46
 
 [cache.cpu0_l1i]
 frequency = 2900
@@ -62,6 +73,10 @@ pair_agu_cost = 1
 latency = 1
 initiation_interval = 1
 ports = 4
+
+# The dependent logical operation uses a nonzero barrel shift.
+[ooo_cpu.cpu0.aarch64.logical_shifted]
+latency = 2
 
 [ooo_cpu.cpu0.aarch64.multiply]
 latency = 3
