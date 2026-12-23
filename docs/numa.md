@@ -92,7 +92,7 @@ PY
 
 [测量汇总](kunpeng-numa.csv)记录了各方向相对本地的差值和单线程顺序读取吞吐。用 `python3 tools/numa/overlay.py docs/kunpeng-numa.csv` 可复算[延迟配置](../configs/kunpeng-numa.toml)。更换机器后请按[测量指南](../tools/numa/README.md)重新采样。共享服务器的系统负载会影响时延，单线程读吞吐不能代表互连峰值。
 
-在同一份[查询程序](kunpeng.md#independent-results)的 585,847 条 ARM64 用户态指令上，用鲲鹏配置冷启动回放，模拟核位于节点 0。四次固定放置均有 4,110 个内存事务。
+在同一份[查询程序](kunpeng.md#independent-results)的 585,847 条 ARM64 用户态指令上，用 P0 版 4 GHz 鲲鹏配置冷启动回放，模拟核位于节点 0。四次固定放置均有 4,110 个内存事务。
 
 | 页放置位置 | 模拟周期数 | 本地请求 | 远端请求 |
 |---|---:|---:|---:|
@@ -103,4 +103,10 @@ PY
 
 固定在节点 2 并把链路限制为 8,000 MB/s 后，模拟得到 694,939 周期。上述周期用于检查路由和参数响应。后续在鲲鹏 CPU 44 上对 Query 和 DEFLATE 分别验证了四种放置。Query 从节点 0 改为节点 3 后，真机周期增加 2.62%，冷回放增加 111.56%。详见[四节点实测和复现步骤](kunpeng-p0/README.md#四节点业务对照)及[带宽测量](../tools/bandwidth/README.md)。
 
-模型保留共享 LLC，不模拟分布式末级缓存、Hydra 的实际路由和共享链路拓扑、完整一致性协议、操作系统迁页或 SMT。
+## 匹配计时前的缓存状态
+
+[四节点对照工具](../tools/arm64-experiments/numa_sweep.py)同时报告 `cold`、`warm` 和 `prepared`。Query 按五个初始化数组恢复 L2，DEFLATE 复用计时前的一次完整预热。输出 `summary.csv` 中的 `state_source` 标明初态来源，`slowdown_error_pp` 给出相对本地节点的周期增幅误差。未选择本地节点时相对指标留空。使用 `--no-prepared` 可只运行前两种模式。
+
+单核回放可指定 `--set cache.cpu0_l2c.prime_lines=/absolute/path/prime-lines.txt`，文件每行一个带 `0x` 前缀的对齐物理行地址，按准备阶段首次写入的顺序排列。需要打开 trace 物理地址、设置 `vmem.synthetic_base`，并使用按物理地址工作的非理想 L2。初始化时装入有效脏行并更新替换状态，不产生测量期请求。重复、越界、未对齐或超过组相联度的输入会报错。回放统计文件时需保留此清单。该功能只适合已知准备阶段且数据能留在 L2 的场景。
+
+本轮 Query 从节点 0 移至节点 3 时，按准备状态回放的周期增幅为 2.21%。详见[时钟、初态和绝对误差](kunpeng-accuracy/README.md#四节点内存放置)。模型保留共享 LLC，不模拟分布式末级缓存、Hydra 的实际路由和共享链路拓扑、完整一致性协议、操作系统迁页或 SMT。

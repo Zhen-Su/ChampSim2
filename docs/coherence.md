@@ -65,18 +65,24 @@ flowchart TD
 | 参数 | 默认行为 | 可调范围 |
 |---|---|---|
 | `coherence.enabled` | `false` | 开启后输出全局一致性统计 |
+| `coherence.store_merge_limit` | 1，禁止合并 | 每个待处理写请求可代表的普通写总数，包含第一笔。鲲鹏配置为 64 |
+| `coherence.snoop_interlock` | `false` | 等待当前针对本核副本的失效确认再转发同一行的数据。鲲鹏配置为 `true` |
 | `coherence.handoff_ns` | 空字符串，每个节点对按 50 ns 估计 | 以分号分行、逗号分列。行为发起核节点，列为对端节点，每项 0 至 1,000,000 ns，可非对称 |
 | `coherence.bandwidth_mbps` | 0，忽略传输序列化和链路排队 | 十进制 MB/s，正数启用限速。与 `numa.bandwidth_mbps` 独立 |
 
 不开 NUMA 时全部核心在节点 0，可直接设 `--set coherence.enabled=true --set coherence.handoff_ns=52`。打开 NUMA 时方阵维度要等于 `numa.nodes`，包括没有模拟核心的节点。每个方向的基础时延与带宽由配置给出，未重建具体处理器上的互连路由。
 
-TOML 见 `phase.simulation.roi.coherence`，JSON 见相应阶段的 `roi.coherence`，文本见 `Coherence Statistics`。计数以仲裁获准时刻为准，每个阶段清零，保留缓存和目录状态。预热不收取核间延迟。若同时输出 `sim` 和 `roi`，两处为同一份阶段全局快照，不应相加。仿真以指令退休为终点，窗口边界处尚未获准的写请求可能落入下一阶段或未被统计。
+合并仅发生在本核 L1D 上已有写请求等待权限时。要求虚拟地址、物理地址、宽度和地址空间一致，且处于同一串普通写中。完全由存储队列转发的同址读允许夹在中间。屏障、原子、设备访问、其他地址或缺少元数据都会中断合并。已经取得目录票号的请求不会被撤走。失效等待只影响正在被其他写核撤销副本的持有者。额外的 `ooo_cpu.cpu0.aarch64.store_forward_latency` 以核周期计，默认 0，在启用 ARM64 执行模型后生效。
+
+TOML 见 `phase.simulation.roi.coherence`，JSON 见相应阶段的 `roi.coherence`，文本见 `Coherence Statistics`。目录请求按仲裁获准时刻计数，写合并和转发等待在各自发生时计数。每个阶段清零，保留缓存和目录状态。预热不收取核间延迟。若同时输出 `sim` 和 `roi`，两处为同一份阶段全局快照，不应相加。仿真以指令退休为终点，窗口边界处尚未获准的写请求可能落入下一阶段或未被统计。
 
 | 输出 | 读法 |
 |---|---|
 | `read_requests`、`exclusive_requests`、`upgrades` | 需要取得共享副本的读、需要写权限的写、其中已持有副本的升级 |
 | `invalidations`、`acknowledgements` | 失效目标核数及预期确认数，按一次完整事务计入 |
 | `transfers`、`remote_transfers` | C2C 行数及其中跨节点的行数 |
+| `combined_stores` | 等待写权限时合并到先前请求的后续写入次数 |
+| `interlocked_forwards`、`forward_wait_ps` | 遇到本地失效冲突的存储转发次数和各次等待的皮秒总和。并行等待可以重叠，不能直接加到总周期 |
 | `ownership_changes`、`false_sharing_candidates` | 两个不同写核交接的次数。其中前后两次写的字节范围均已知且互不重叠时记一个伪共享候选，无法据此判定源码变量的语义 |
 | `control_bytes`、`data_bytes`、`remote_bytes` | 全部控制字节、全部数据字节，以及上述两者中跨节点的部分 |
 | `service_ps`、`queue_delay_ps`、`line_wait_ps` | 无争用服务时间、链路争用增加的时间、等待同一行前序请求的时间。单位均为 ps，各行可重叠，不等于核心停顿周期 |
@@ -108,4 +114,4 @@ TOML 见 `phase.simulation.roi.coherence`，JSON 见相应阶段的 `roi.coheren
 
 **结果适合比较配置敏感性。** 该实现将同一行的请求串行化，以计时方式表示失效和确认，仍保留共享 LLC 及既有写入路径。它未实现完整 MESI、MOESI 或 CHI 瞬态、逐跳互连和指令缓存失效。trace 固定了控制流、自旋次数和独占写的成败。回放不会重算程序读值，也无法验证锁的正确性或 ARM 弱内存序。
 
-上表仅验证共享计数器的模型行为。另一次[双核独立变量实验](kunpeng-p0/README.md#单核与双核独立负载)对比了真机和模拟器。跨插槽同一缓存行写入的周期数相对分行写入，真机为 2.12 倍，模拟为 65.48 倍。当前模型明显高估了这组伪共享的代价。
+上表仅验证早期共享计数器的模型行为。另一次[双核独立变量实验](kunpeng-accuracy/README.md#双核共享写)对比了真机和两版模拟器。跨插槽同一缓存行写入的周期数相对分行写入，真机为 2.12 倍，模拟从 65.48 倍降到 1.91 倍。不同节点间的差异仍有低估。

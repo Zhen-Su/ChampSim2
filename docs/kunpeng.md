@@ -1,5 +1,10 @@
 # AArch64 calibration and independent workload checks
 
+The historical comparison below used the 4 GHz profile. The
+[updated comparison](kunpeng-accuracy/README.md) uses a 2,900 MHz core
+and cache clock, four additional cycles for a fully forwarded load and
+an explicit model of the work performed before the measured interval.
+
 See the [follow-up measurements](kunpeng-p0/README.md) for L1D miss accounting,
 four-node placement, paired workload checks and bandwidth sweeps.
 
