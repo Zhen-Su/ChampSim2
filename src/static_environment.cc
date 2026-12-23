@@ -504,6 +504,9 @@ champsim::static_environment::static_environment(const runtime_config& cfg)
     cores.back().mmio_latency = cfg.value<unsigned>(key + ".aarch64.mmio_latency", 100);
     cores.back().arm_execution.configure(cfg, key);
     cores.back().arm_ordering = cfg.value<bool>(key + ".aarch64.ordering", true);
+    cores.back().combine_stores = directory && defs::num_cpus > 1 && directory->store_merge_limit() > 1;
+    if (directory && defs::num_cpus > 1 && directory->snoop_interlock())
+      cores.back().snoops = directory.get();
     if (defs::num_cpus > 1)
       cores.back().atomic_lines = atomic_lines;
   }

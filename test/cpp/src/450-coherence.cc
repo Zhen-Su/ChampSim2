@@ -132,6 +132,29 @@ TEST_CASE("False sharing requires a known nonoverlapping byte range and a differ
   CHECK(dir.statistics().remote_bytes == 80);
 }
 
+TEST_CASE("A snoop interlock holds only a displaced copy until acknowledgement", "[coherence]")
+{
+  const bool enabled = GENERATE(true, false);
+  champsim::runtime_config cfg;
+  cfg.set("coherence.enabled=true");
+  cfg.set(enabled ? "coherence.snoop_interlock=true" : "coherence.snoop_interlock=false");
+  champsim::coherence_directory dir{champsim::coherence_config{cfg, 3}};
+  store(dir, line_a);
+  coherence_request req;
+  REQUIRE_FALSE(dir.ready(req, line_a, 1, true, 8, {}, false));
+  const time_point early{picoseconds{100}};
+  CHECK(dir.forward_ready(line_a, 1, early) == early);
+  CHECK(dir.forward_ready(line_a, 2, early) == early);
+  CHECK(dir.forward_ready(line_b, 0, early) == early);
+  CHECK(dir.forward_ready(line_a, 0, req.time) == req.time);
+  CHECK(dir.forward_ready(champsim::address{0x8008}, 0, early) == (enabled ? req.time : early));
+  CHECK(dir.statistics().interlocked_forwards == (enabled ? 1 : 0));
+  CHECK(dir.statistics().forward_wait_ps == (enabled ? 49900 : 0));
+  dir.evict(line_a, 0, coherence_level::l1d);
+  dir.evict(line_a, 0, coherence_level::l2);
+  CHECK(dir.forward_ready(line_a, 0, early) == early);
+}
+
 TEST_CASE("Optional phase coherence statistics agree in all output formats", "[coherence]")
 {
   const bool enabled = GENERATE(false, true);

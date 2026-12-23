@@ -171,7 +171,8 @@ def evaluate(args):
                native_mips=median(r['mips'] for r in rounds), sim_mips=1000 * sum(counts) / elapsed,
                min_overlap_pct=overlap, local_requests=roi['numa']['local_requests'],
                remote_requests=roi['numa']['remote_requests'])
-    for key in ('transfers', 'remote_transfers', 'ownership_changes', 'false_sharing_candidates', 'remote_bytes'):
+    for key in ('transfers', 'remote_transfers', 'ownership_changes', 'false_sharing_candidates', 'remote_bytes',
+                'combined_stores', 'interlocked_forwards', 'forward_wait_ps'):
         row[key] = roi['coherence'][key] if cores > 1 else None
     for name, records in [('cores', per_core), ('rounds', rounds), ('summary', [row])]:
         with (out / (name + '.csv')).open('x', newline='') as stream:

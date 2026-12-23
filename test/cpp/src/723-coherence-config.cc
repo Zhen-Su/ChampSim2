@@ -11,6 +11,8 @@ TEST_CASE("Coherence is optional and defaults to a single shared domain", "[cohe
   CHECK_FALSE(defaults.enabled);
   CHECK((defaults.cpu_to_node == std::vector<std::size_t>{0, 0, 0}));
   CHECK(defaults.bandwidth_mbps == 0);
+  CHECK(defaults.store_merge_limit == 1);
+  CHECK_FALSE(defaults.snoop_interlock);
   REQUIRE(defaults.handoff_ns.size() == 1);
   CHECK(defaults.handoff_ns.at(0).at(0) == 50);
 
@@ -63,7 +65,8 @@ TEST_CASE("Coherence rejects malformed and out-of-range configuration", "[cohere
 {
   const auto invalid =
       GENERATE("enabled=1", "bandwidth_mbps=-1", "bandwidth_mbps=4294967296", "handoff_ns=3", "handoff_ns=1,2;3", "handoff_ns=1,2;3,4;", "handoff_ns=1,2;3,4,5",
-               "handoff_ns=1,2;-3,4", "handoff_ns=0,1;1,1000001", "handoff_ns=1,2;3, ", "handoff_ns=1,2;3,4x", "handoff_ns=0,18446744073709551616;1,0");
+               "handoff_ns=1,2;-3,4", "handoff_ns=0,1;1,1000001", "handoff_ns=1,2;3, ", "handoff_ns=1,2;3,4x", "handoff_ns=0,18446744073709551616;1,0",
+               "store_merge_limit=0", "store_merge_limit=4294967296", "snoop_interlock=1");
   CAPTURE(invalid);
   champsim::runtime_config cfg;
   cfg.set("numa.enabled=true");

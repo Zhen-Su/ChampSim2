@@ -42,6 +42,55 @@ input_instr_v2 arm_access(uint64_t va, uint64_t pa, uint8_t width, bool store = 
 }
 } // namespace
 
+TEST_CASE_METHOD(memory_core, "A64 store combining respects byte ranges and ordering boundaries")
+{
+  core.combine_stores = true;
+  const auto store = arm_access(0x1000, 0x2000, 8, true);
+  enqueue(store);
+  const auto group = core.SQ.back().store_group;
+  REQUIRE(group != 0);
+  enqueue(arm_access(0x1000, 0x2000, 8));
+  enqueue(store);
+  REQUIRE(core.SQ.back().store_group == group);
+
+  SECTION("Other bytes in the same physical line") { enqueue(arm_access(0x1008, 0x2008, 8, true)); }
+  SECTION("Partial overwrite") { enqueue(arm_access(0x1000, 0x2000, 4, true)); }
+  SECTION("Another PA") { enqueue(arm_access(0x1000, 0x3000, 8, true)); }
+  SECTION("Physical alias") { enqueue(arm_access(0x4000, 0x2000, 8, true)); }
+  SECTION("Unrelated load") { enqueue(arm_access(0x1080, 0x2080, 8)); }
+  SECTION("Synchronization without memory operands")
+  {
+    input_instr_v2 fence{};
+    fence.reserved[1] = store.reserved[1];
+    auto* meta = fence.source_memory_value[0] + champsim::TRACE_AARCH64_METADATA_OFFSET;
+    meta[0] = 0xbf;
+    meta[1] = 0x3b;
+    meta[2] = 0x03;
+    meta[3] = 0xd5; // DMB ISH
+    enqueue(fence);
+  }
+  SECTION("Release store")
+  {
+    auto ordered = store;
+    auto* meta = ordered.source_memory_value[0] + champsim::TRACE_AARCH64_METADATA_OFFSET;
+    meta[0] = 0x20;
+    meta[1] = 0xfc;
+    meta[2] = 0x9f;
+    meta[3] = 0xc8; // STLR X0,[X1]
+    enqueue(ordered);
+    CHECK(core.SQ.back().store_group == 0);
+  }
+  SECTION("No trace PA")
+  {
+    core.use_trace_pa = false;
+    enqueue(store);
+    CHECK(core.SQ.back().store_group == 0);
+    core.use_trace_pa = true;
+  }
+  enqueue(store);
+  CHECK(core.SQ.back().store_group != group);
+}
+
 TEST_CASE_METHOD(memory_core, "A64 early load overlaps AGU work with queue admission only on ordinary loads")
 {
   champsim::runtime_config cfg;

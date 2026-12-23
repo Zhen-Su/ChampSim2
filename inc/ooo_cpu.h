@@ -50,6 +50,10 @@
 
 class CACHE;
 class VirtualMemory;
+namespace champsim
+{
+class coherence_directory;
+}
 class CacheBus
 {
   using channel_type = champsim::channel;
@@ -75,6 +79,7 @@ struct LSQ_ENTRY : champsim::program_ordered<LSQ_ENTRY> {
   bool io = false;
   bool partial_overlap = false;
   bool last_atomic_store = false;
+  uint64_t store_group = 0;
   bool early_load = false;
   champsim::address ip{};
   champsim::chrono::clock::time_point ready_time{champsim::chrono::clock::time_point::max()};
@@ -146,6 +151,16 @@ public:
   unsigned mmio_latency = 100;
   champsim::aarch64::execution_model arm_execution;
   bool arm_ordering = true;
+  bool combine_stores = false;
+  champsim::coherence_directory* snoops = nullptr;
+  // Only consecutive ordinary writes to the same bytes can share a
+  // pending permission request. Track boundaries in dispatch order.
+  struct store_stream {
+    champsim::address va{}, pa{};
+    std::array<uint8_t, 2> asid{};
+    uint8_t width = 0;
+    uint64_t group = 0;
+  } stores;
   bool waiting_for_isb = false;
   std::shared_ptr<champsim::aarch64::atomic_lines> atomic_lines{};
 
@@ -209,7 +224,7 @@ public:
   void do_execution(ooo_model_instr& instr);
   void do_memory_scheduling(ooo_model_instr& instr);
   void do_complete_execution(ooo_model_instr& instr);
-  void note_store_forward(ooo_model_instr& instr) const;
+  void note_store_forward(ooo_model_instr& instr, const LSQ_ENTRY& load) const;
 
   void do_finish_store(const LSQ_ENTRY& sq_entry);
   bool do_complete_store(const LSQ_ENTRY& sq_entry);

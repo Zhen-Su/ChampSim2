@@ -171,6 +171,7 @@ bool coherence_directory::ready(coherence_request& req, address pa, std::size_t 
     }
     line.owner = cpu;
     line.exclusive = true;
+    line.invalidating_until = req.time;
     line.offset = offset;
     line.width = width;
   } else if (line.owner != cpu) {
@@ -179,10 +180,27 @@ bool coherence_directory::ready(coherence_request& req, address pa, std::size_t 
   return now >= req.time;
 }
 
+auto coherence_directory::forward_ready(address pa, std::size_t cpu, time_point earliest) -> time_point
+{
+  // Model a local snoop hazard only for a holder being invalidated by
+  // another writer. Do not allocate a directory entry for SQ forwarding.
+  auto it = lines.find(key(pa));
+  if (config.snoop_interlock && it != lines.end()) {
+    const auto& line = it->second;
+    if (line.invalidating_until > earliest && line.owner && line.owner != cpu && line.present(cpu)) {
+      ++stats.interlocked_forwards;
+      stats.forward_wait_ps += (line.invalidating_until - earliest).count();
+      return line.invalidating_until;
+    }
+  }
+  return earliest;
+}
+
 void coherence_directory::complete(address pa)
 {
   auto pos = lines.find(key(pa));
   auto& line = pos->second;
+  line.invalidating_until = {};
   ++line.head;
   if (line.owner && !line.present(*line.owner)) {
     line.owner.reset();

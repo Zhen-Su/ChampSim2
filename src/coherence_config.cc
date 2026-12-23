@@ -9,7 +9,9 @@
 #include "runtime_config.h"
 
 champsim::coherence_config::coherence_config(const runtime_config& cfg, std::size_t cpu_count)
-    : enabled(cfg.value<bool>("coherence.enabled", false)), bandwidth_mbps(cfg.value<uint32_t>("coherence.bandwidth_mbps", 0))
+    : enabled(cfg.value<bool>("coherence.enabled", false)), bandwidth_mbps(cfg.value<uint32_t>("coherence.bandwidth_mbps", 0)),
+      store_merge_limit(cfg.positive_value<uint32_t>("coherence.store_merge_limit", 1)),
+      snoop_interlock(cfg.value<bool>("coherence.snoop_interlock", false))
 {
   std::size_t nodes = 1;
   if (cfg.value<bool>("numa.enabled", false)) {

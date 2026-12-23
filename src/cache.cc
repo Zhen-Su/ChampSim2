@@ -109,7 +109,8 @@ auto CACHE::operator=(CACHE&& other) -> CACHE&
 CACHE::tag_lookup_type::tag_lookup_type(const request_type& req, bool local_pref, bool skip)
     : address(req.address), v_address(req.v_address), data(req.data), ip(req.ip), instr_id(req.instr_id), pf_metadata(req.pf_metadata), cpu(req.cpu),
       type(req.type), prefetch_from_this(local_pref), skip_fill(skip), is_translated(req.is_translated), trace_pa(req.trace_pa),
-      trace_pa_valid(req.trace_pa_valid), trace_write_through(req.trace_write_through), trace_width(req.trace_width), asid{req.asid[0], req.asid[1]},
+      trace_pa_valid(req.trace_pa_valid), trace_write_through(req.trace_write_through), trace_width(req.trace_width), store_group(req.store_group),
+      asid{req.asid[0], req.asid[1]},
       instr_depend_on_me(req.instr_depend_on_me)
 {
 }
@@ -745,6 +746,25 @@ long CACHE::operate()
     while (slots > 0 && tag_check_ready_end != std::end(inflight_tag_check) && is_ready(*tag_check_ready_end) && is_translated(*tag_check_ready_end)) {
       auto& pkt = *tag_check_ready_end++;
       if (arbitrate && pkt.trace_pa_valid && (pkt.type == access_type::LOAD || pkt.type == access_type::WRITE)) {
+        if (pkt.store_group && !pkt.coherence.ticket && pkt.type == access_type::WRITE) {
+          // A committed overwrite can join an older local write while it
+          // waits for ownership. Never withdraw a FIFO ticket, and never
+          // modify a request that already reached the tag or fill path.
+          auto first = std::make_reverse_iterator(std::prev(tag_check_ready_end));
+          auto last = std::make_reverse_iterator(tag_check_ready_begin);
+          auto prev = std::find_if(first, last, [&pkt](const auto& older) {
+            return older.store_group == pkt.store_group && older.coherence.ticket && older.instr_id < pkt.instr_id;
+          });
+          if (prev != last && (!prev->coherence.granted || prev->coherence.time > current_time) &&
+              prev->store_count < directory->store_merge_limit() && prev->address == pkt.address &&
+              prev->trace_width == pkt.trace_width && champsim::same_address_space(*prev, pkt)) {
+            ++prev->store_count;
+            directory->note_combined_store();
+            pkt.combined = true;
+            --slots;
+            continue;
+          }
+        }
         const auto granted = pkt.coherence.granted;
         const auto ready = directory->ready(pkt.coherence, pkt.address, directory_cpu, pkt.type == access_type::WRITE, pkt.trace_width, current_time, warmup);
         // A new grant or a tag probe consumes a slot. Polling a pending
@@ -760,6 +780,8 @@ long CACHE::operate()
       });
     }
     auto hits_end = std::stable_partition(tag_check_ready_begin, tag_check_ready_end, [this](const auto& pkt) {
+      if (pkt.combined)
+        return true;
       if (!this->try_hit(pkt))
         return false;
       if (pkt.coherence.granted)

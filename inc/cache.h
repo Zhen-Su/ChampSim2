@@ -78,6 +78,9 @@ class CACHE : public champsim::operable
     bool trace_pa_valid = false;
     bool trace_write_through = false;
     uint8_t trace_width = 0;
+    uint64_t store_group = 0;
+    uint32_t store_count = 1;
+    bool combined = false;
     champsim::coherence_request coherence{};
 
     uint8_t asid[2] = {std::numeric_limits<uint8_t>::max(), std::numeric_limits<uint8_t>::max()};

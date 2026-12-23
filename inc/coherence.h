@@ -39,6 +39,7 @@ class coherence_directory
     bool exclusive = false;
     uint8_t offset = 0, width = 0;
     uint64_t head = 1, next = 1;
+    time_point invalidating_until{};
     bool present(std::size_t cpu) const;
     bool idle() const { return head == next && sharers.empty(); }
   };
@@ -60,6 +61,10 @@ public:
   // accepted hit. Other lines can progress while the owner or ACKs respond.
   bool ready(coherence_request& req, address pa, std::size_t cpu, bool write, uint8_t width, time_point now, bool warmup);
   void complete(address pa);
+  [[nodiscard]] uint32_t store_merge_limit() const { return config.store_merge_limit; }
+  void note_combined_store() { ++stats.combined_stores; }
+  [[nodiscard]] bool snoop_interlock() const { return config.snoop_interlock; }
+  time_point forward_ready(address pa, std::size_t cpu, time_point earliest);
 
   void reset_stats() { stats = {}; }
   [[nodiscard]] coherence_statistics statistics() const { return stats; }

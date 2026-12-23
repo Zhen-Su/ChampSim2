@@ -606,6 +606,25 @@ void O3_CPU::do_execution(ooo_model_instr& instr)
 
 void O3_CPU::do_memory_scheduling(ooo_model_instr& instr)
 {
+  bool combinable = false;
+  if (combine_stores) {
+    const bool ordinary = !warmup && instr.arm_metadata && use_trace_pa &&
+                          champsim::aarch64::decode_order(instr.arm_opcode) == champsim::aarch64::ordering::normal;
+    if (!ordinary || instr.memory_asid() != stores.asid)
+      stores.width = 0;
+    if (instr.num_mem_ops() != 0) {
+      // An unknown address, split operand, device access or ordered
+      // instruction breaks the stream, even when it issues out of order.
+      if (ordinary && instr.arm_memory.fragments.size() == 1) {
+        const auto& op = instr.arm_memory.fragments.front();
+        combinable = op.physical && !op.io && op.width != 0;
+        if (stores.va != op.va || stores.pa != op.pa || stores.width != op.width)
+          stores.width = 0;
+      }
+      if (!combinable)
+        stores.width = 0;
+    }
+  }
   const auto describe = [&](LSQ_ENTRY& entry, std::size_t i) {
     if (!instr.arm_memory.fragments.empty()) {
       const auto& fragment = instr.arm_memory.fragments.at(i);
@@ -641,7 +660,7 @@ void O3_CPU::do_memory_scheduling(ooo_model_instr& instr)
       if (sq_it->fetch_issued) { // Store already executed
         if (!load.partial_overlap) {
           load.finish(instr);
-          note_store_forward(instr);
+          note_store_forward(instr, load);
           q_entry->reset();
         }
       } else {
@@ -655,6 +674,10 @@ void O3_CPU::do_memory_scheduling(ooo_model_instr& instr)
       }
       break;
     }
+    // Only a fully forwarded read can be invisible to other observers.
+    if (combine_stores && q_entry->has_value() &&
+        ((*q_entry)->partial_overlap || (*q_entry)->producer_id == std::numeric_limits<uint64_t>::max()))
+      stores.width = 0;
   }
 
   for (std::size_t index = 0; index < instr.num_stores(); ++index) {
@@ -662,6 +685,11 @@ void O3_CPU::do_memory_scheduling(ooo_model_instr& instr)
     const auto dmem = instr.arm_memory.fragments.empty() ? instr.destination_memory.at(index) : instr.arm_memory.fragments.at(slot).va;
     SQ.emplace_back(dmem, instr.instr_id, instr.ip, instr.memory_asid()); // add it to the store queue
     describe(SQ.back(), slot);
+    if (combinable) {
+      if (!stores.width)
+        stores = {SQ.back().virtual_address, SQ.back().trace_pa, SQ.back().asid, SQ.back().width, stores.group + 1};
+      SQ.back().store_group = stores.group;
+    }
     SQ.back().last_atomic_store = instr.arm_metadata && arm_ordering && index + 1 == instr.num_stores() &&
                                   champsim::aarch64::atomic_write(champsim::aarch64::decode_order(instr.arm_opcode));
   }
@@ -717,12 +745,16 @@ long O3_CPU::operate_lsq()
   return store_bw.amount_consumed() + load_bw.amount_consumed();
 }
 
-void O3_CPU::note_store_forward(ooo_model_instr& instr) const
+void O3_CPU::note_store_forward(ooo_model_instr& instr, const LSQ_ENTRY& load) const
 {
   // Both dispatch and store completion run after the current cycle's ROB
   // completion check. Multiple forwarded fragments can arrive in parallel.
-  if (!warmup && instr.arm_metadata && arm_execution.store_forward_latency() != 0)
-    instr.arm_forward_start = std::max(instr.arm_forward_start, current_time + clock_period);
+  if (!warmup && instr.arm_metadata && (arm_execution.store_forward_latency() != 0 || snoops)) {
+    auto earliest = current_time + clock_period;
+    if (snoops && load.trace_pa_valid)
+      earliest = snoops->forward_ready(load.trace_pa, cpu, earliest);
+    instr.arm_forward_start = std::max(instr.arm_forward_start, earliest);
+  }
 }
 
 void O3_CPU::do_finish_store(const LSQ_ENTRY& sq_entry)
@@ -742,7 +774,7 @@ void O3_CPU::do_finish_store(const LSQ_ENTRY& sq_entry)
       dependent->producer_id = std::numeric_limits<uint64_t>::max();
     } else {
       auto& load = dependent->finish(std::begin(ROB), std::end(ROB));
-      note_store_forward(load);
+      note_store_forward(load, *dependent);
       dependent.reset();
     }
   }
@@ -755,6 +787,7 @@ bool O3_CPU::do_complete_store(const LSQ_ENTRY& sq_entry)
   data_packet.trace_pa = sq_entry.trace_pa;
   data_packet.trace_pa_valid = sq_entry.trace_pa_valid;
   data_packet.trace_width = sq_entry.width;
+  data_packet.store_group = sq_entry.store_group;
   std::copy(sq_entry.asid.begin(), sq_entry.asid.end(), data_packet.asid);
   data_packet.instr_id = sq_entry.instr_id;
   data_packet.ip = sq_entry.ip;

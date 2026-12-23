@@ -79,6 +79,7 @@ class channel
     // allocating a stale private copy after a remote invalidation.
     bool trace_write_through = false;
     uint8_t trace_width = 0; // Physical fragment size, zero if unavailable.
+    uint64_t store_group = 0; // Core-to-L1D only, zero forbids combining.
   };
 
   struct response {

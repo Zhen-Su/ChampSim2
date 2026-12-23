@@ -14,9 +14,11 @@ struct coherence_statistics {
   uint64_t ownership_changes = 0, false_sharing_candidates = 0, remote_transfers = 0;
   uint64_t control_bytes = 0, data_bytes = 0, remote_bytes = 0;
   uint64_t service_ps = 0, queue_delay_ps = 0, line_wait_ps = 0;
+  uint64_t combined_stores = 0;
+  uint64_t interlocked_forwards = 0, forward_wait_ps = 0;
 
   // Keep the three output formats in sync, including counters with no events.
-  std::array<std::pair<const char*, uint64_t>, 15> counters() const
+  std::array<std::pair<const char*, uint64_t>, 18> counters() const
   {
     return {{{"read_requests", read_requests},
              {"exclusive_requests", exclusive_requests},
@@ -32,6 +34,9 @@ struct coherence_statistics {
              {"remote_bytes", remote_bytes},
              {"service_ps", service_ps},
              {"queue_delay_ps", queue_delay_ps},
+             {"combined_stores", combined_stores},
+             {"interlocked_forwards", interlocked_forwards},
+             {"forward_wait_ps", forward_wait_ps},
              {"line_wait_ps", line_wait_ps}}};
   }
 };
