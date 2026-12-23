@@ -167,6 +167,7 @@ private:
   std::vector<CACHE*> trace_peers;
   champsim::coherence_directory* directory = nullptr;
   std::size_t directory_cpu = 0;
+  std::vector<champsim::address> initial_lines{};
   champsim::coherence_level directory_level = champsim::coherence_level::l1d;
   BLOCK* resident_line(champsim::address address);
   bool is_shared_store(const tag_lookup_type& packet) const;
@@ -239,6 +240,8 @@ public:
   [[deprecated("This function should not be used to access the blocks directly.")]] [[nodiscard]] uint64_t get_way(uint64_t address, uint64_t set) const;
 
   long invalidate_entry(champsim::address inval_addr);
+  // Seed an initial working set before starting the first timed phase.
+  void load_initial_lines(const std::string& path, const VirtualMemory& memory);
   // Connect the other cores' private data caches once, after construction.
   void add_trace_peer(CACHE& l1d, CACHE& l2);
   void connect_coherence(champsim::coherence_directory& shared, std::size_t core, champsim::coherence_level level);

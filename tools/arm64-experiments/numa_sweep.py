@@ -9,7 +9,8 @@ from pathlib import Path
 import subprocess
 import tomllib
 
-from compare import check, native, verify_capture
+from compare import check, compare, native, verify_capture
+from query_preparation import query_lines
 from replay import replay, ROOT
 
 
@@ -53,9 +54,49 @@ def measure(args, nodes, checksum, count):
     check_elf(args.capture, out / 'SHA256SUMS')
 
 
+def replay_prepared_query(args, cfg, samples, out, prime):
+    """Install the data touched by prepare(), leaving code, predictors and page walks cold."""
+    trace = args.capture / 'results/trace_vcpu0.champsim2.zst'
+    result = out / f'prepared-{cfg.stem}.toml'
+    cmd = [args.binary, '--config', cfg, '--set', f'cache.cpu0_l2c.prime_lines={prime}',
+           '--trace-version', '2', '--no-repeat', '-w', '0', '--toml', result, '--', trace]
+    with result.with_suffix('.log').open('xb') as log:
+        subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=args.timeout)
+    records = compare(args.capture, samples, [result])
+    with (out / 'prepared.csv').open('x', newline='') as f:
+        csv.writer(f).writerows(records)
+
+
+def normalize(rows):
+    # Normalize within the same cache state. A subset of nodes may omit
+    # the local baseline, in which case no relative comparison is justified.
+    local = {row['phase']: row for row in rows if row['memory_node'] == row['cpu_node']}
+    for row in rows:
+        base = local.get(row['phase'])
+        if base is None:
+            row.update(native_slowdown_pct='', sim_slowdown_pct='', slowdown_error_pp='')
+            continue
+        hw = 100 * (int(row['native_cycles']) / int(base['native_cycles']) - 1)
+        sim = 100 * (int(row['sim_cycles']) / int(base['sim_cycles']) - 1)
+        row.update(native_slowdown_pct=round(hw, 6), sim_slowdown_pct=round(sim, 6),
+                   slowdown_error_pp=round(sim - hw, 6))
+
+
 def compare_nodes(args, nodes, checksum, count, workload):
     check_elf(args.capture, args.samples / 'SHA256SUMS')
-    config = (ROOT / 'configs/kunpeng.toml').read_text() + '\n' + (ROOT / 'configs/kunpeng-numa.toml').read_text()
+    config = args.profile.read_text() + '\n' + (ROOT / 'configs/kunpeng-numa.toml').read_text()
+    phases = [('cold', 'cold'), ('warm', 'warm')]
+    prime = None
+    line_count = 0
+    if not args.no_prepared:
+        if workload == 'query':
+            prime = (args.output / 'prime-lines.txt').resolve()
+            line_count = query_lines(args.capture, count, prime)
+            phases.append(('prepared', 'prepared'))
+        else:
+            # DEFLATE prepare() actually runs query() before enabling the PMU.
+            # Use the already verified full pass and record its provenance.
+            phases.append(('prepared', 'warm'))
     rows = []
     source = None
     for node in nodes:
@@ -70,10 +111,14 @@ def compare_nodes(args, nodes, checksum, count, workload):
         out = args.output / f'node{node}'
         replay(argparse.Namespace(capture=args.capture, native_csv=report, output=out,
                                   config=[cfg], binary=args.binary, timeout=args.timeout))
-        for phase in ('cold', 'warm'):
-            with (out / f'{phase}.csv').open(newline='') as f:
+        if prime is not None:
+            replay_prepared_query(args, cfg, report, out, prime)
+        for phase, origin in phases:
+            with (out / f'{origin}.csv').open(newline='') as f:
                 hw, sim = csv.DictReader(f)
-            result = tomllib.loads((out / f'{phase}-n{node}.toml').read_text())
+            result = tomllib.loads((out / f'{origin}-n{node}.toml').read_text())
+            actual = result['config']['cache']['cpu0_l2c'].get('prime_lines', '')
+            check(actual == (str(prime) if origin == 'prepared' else ''), 'unexpected L2 initial state')
             numa = result['config']['numa']
             check(numa['enabled'] and str(numa['cpu_to_node']) == str(source)
                   and numa['memory_policy'] == 'fixed' and numa['fixed_node'] == node, 'unexpected routing')
@@ -84,7 +129,10 @@ def compare_nodes(args, nodes, checksum, count, workload):
                              memory_node=node, native_samples=7, native_cycles=hw['cycles'], sim_cycles=sim['cycles'],
                              native_ipc=hw['ipc'], sim_ipc=sim['ipc'], ipc_error_pct=sim['ipc_error_pct'],
                              native_mpki=hw['l1d_read_mpki'], sim_mpki=sim['l1d_read_mpki'],
-                             local_requests=local, remote_requests=remote))
+                             local_requests=local, remote_requests=remote,
+                             state_source='prepare_l2' if origin == 'prepared' else origin,
+                             prime_lines=line_count if origin == 'prepared' else 0))
+    normalize(rows)
     with (args.output / 'summary.csv').open('x', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
@@ -115,6 +163,9 @@ if __name__ == '__main__':
     parser.add_argument('--nodes', default='0,1,2,3', help='comma-separated memory nodes')
     parser.add_argument('--samples', type=Path, help='replay this native sample directory instead of measuring')
     parser.add_argument('--binary', type=Path, default=ROOT / 'bin/champsim')
+    parser.add_argument('--profile', type=Path, default=ROOT / 'configs/kunpeng.toml',
+                        help='single-core base configuration without NUMA overrides')
+    parser.add_argument('--no-prepared', action='store_true', help='only run cold and full-trace warm controls')
     parser.add_argument('--timeout', type=int, default=300, help='seconds per process')
     parser.add_argument('-o', '--output', type=Path, required=True)
     try:

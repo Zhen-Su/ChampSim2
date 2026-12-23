@@ -432,6 +432,12 @@ champsim::static_environment::static_environment(const runtime_config& cfg)
   }
 
   coherence_config coherence{cfg, defs::num_cpus};
+  const auto prime = cfg.value<std::string>("cache.cpu0_l2c.prime_lines", "");
+  if (!prime.empty()) {
+    if (defs::num_cpus != 1 || !cfg.value<bool>("ooo_cpu.cpu0.aarch64.use_trace_pa", true))
+      throw std::runtime_error{"prime_lines requires one core and trace physical addresses"};
+    caches.at(1 + 4).load_initial_lines(prime, vmem);
+  }
   if (coherence.enabled)
     directory = std::make_unique<coherence_directory>(std::move(coherence));
   cores.reserve(defs::num_cpus);

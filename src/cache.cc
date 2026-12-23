@@ -17,9 +17,12 @@
 #include "cache.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <fstream>
 #include <iomanip>
 #include <numeric>
+#include <unordered_set>
 #include <fmt/core.h>
 
 #include "bandwidth.h"
@@ -35,7 +38,7 @@
 
 CACHE::CACHE(CACHE&& other)
     : operable(other), prefetch_asid(other.prefetch_asid), trace_peers(std::move(other.trace_peers)), directory(other.directory),
-      directory_cpu(other.directory_cpu), directory_level(other.directory_level),
+      directory_cpu(other.directory_cpu), initial_lines(std::move(other.initial_lines)), directory_level(other.directory_level),
 
       upper_levels(std::move(other.upper_levels)), lower_level(std::move(other.lower_level)), lower_translate(std::move(other.lower_translate)),
 
@@ -54,6 +57,7 @@ CACHE::CACHE(CACHE&& other)
 
 auto CACHE::operator=(CACHE&& other) -> CACHE&
 {
+  initial_lines = std::move(other.initial_lines);
   this->clock_period = other.clock_period;
   this->current_time = other.current_time;
   this->warmup = other.warmup;
@@ -1102,10 +1106,51 @@ void CACHE::impl_replacement_cache_fill(uint32_t triggering_cpu, long set, long 
 
 void CACHE::impl_replacement_final_stats() const { repl_module_pimpl->impl_replacement_final_stats(); }
 
+void CACHE::load_initial_lines(const std::string& path, const VirtualMemory& memory)
+{
+  std::ifstream input{path};
+  if (!input || memory.synthetic_base == 0 || perfect || virtual_prefetch)
+    throw std::runtime_error{"prime_lines requires a readable list, a guest PA partition and a non-perfect, physically addressed cache"};
+
+  std::unordered_set<uint64_t> seen;
+  std::vector<std::size_t> occupancy(NUM_SET);
+  std::vector<champsim::address> lines;
+  for (std::string row; std::getline(input, row);) {
+    if (!row.empty() && row.back() == '\r')
+      row.pop_back();
+    uint64_t pa = 0;
+    const auto end = row.data() + row.size();
+    if (row.size() < 3 || row.substr(0, 2) != "0x")
+      throw std::runtime_error{"prime_lines expects one 0x-prefixed physical address per line"};
+    const auto parsed = std::from_chars(row.data() + 2, end, pa, 16);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || pa % BLOCK_SIZE || !seen.insert(pa).second)
+      throw std::runtime_error{"prime_lines requires unique, aligned physical cache line addresses"};
+    const champsim::address addr{pa};
+    memory.validate_trace_pa(addr, BLOCK_SIZE);
+    if (++occupancy.at(get_set_index(addr)) > NUM_WAY)
+      throw std::runtime_error{"prime_lines working set exceeds the cache associativity"};
+    lines.push_back(addr);
+  }
+  if (!input.eof() || lines.empty())
+    throw std::runtime_error{"prime_lines could not read a nonempty initial working set"};
+  initial_lines = std::move(lines);
+}
+
 void CACHE::initialize()
 {
   impl_prefetcher_initialize();
   impl_initialize_replacement();
+  // The initializer wrote each of these lines before measurement. Restore
+  // replacement order without fabricating requests, prefetches or TLB hits.
+  for (const auto addr : initial_lines) {
+    auto [first, last] = get_set_span(addr);
+    auto way = std::find_if(first, last, [](const auto& line) { return !line.valid; });
+    CHAMPSIM_ASSERT(way != last);
+    way->address = addr;
+    way->valid = way->dirty = true;
+    impl_replacement_cache_fill(0, get_set_index(addr), std::distance(first, way), addr, {}, {}, access_type::WRITE);
+  }
+  initial_lines.clear();
 }
 
 void CACHE::begin_phase()
