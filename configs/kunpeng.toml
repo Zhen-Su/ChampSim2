@@ -8,11 +8,28 @@ pte_page_size = 4096
 num_levels = 4
 synthetic_base = 2147483648
 
+# Long dependent loads on the reference host measured ~2.89 cycles/ns.
+# Use one clock domain for the core, private caches, TLBs and page walker.
+# LLC frequency is an assumption. Keep the DRAM controller independent.
+[ptw.cpu0_ptw]
+frequency = 2900
+
+[cache.cpu0_itlb]
+frequency = 2900
+
+[cache.cpu0_stlb]
+frequency = 2900
+
+[cache.llc]
+frequency = 2900
+
 [cache.cpu0_l1i]
+frequency = 2900
 sets = 256
 ways = 4
 
 [cache.cpu0_l2c]
+frequency = 2900
 sets = 2048
 ways = 10
 
@@ -20,12 +37,15 @@ ways = 10
 # Effective throughput limits for the default single-core topology.
 # Port counts and intervals jointly fit rates, without identifying physical units.
 [ooo_cpu.cpu0]
+frequency = 2900
 lq_width = 3
 [cache.cpu0_l1d]
+frequency = 2900
 sets = 256
 ways = 4
 max_tag_check = 6
 [cache.cpu0_dtlb]
+frequency = 2900
 max_tag_check = 6
 
 [ooo_cpu.cpu0.basic_btb]
@@ -34,6 +54,8 @@ fixed_4byte_calls = true
 [ooo_cpu.cpu0.aarch64]
 enabled = true
 early_load = true
+# Additional cycles after address and forwarded data are both available.
+store_forward_latency = 4
 pair_agu_cost = 1
 
 [ooo_cpu.cpu0.aarch64.integer]
