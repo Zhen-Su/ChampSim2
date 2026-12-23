@@ -258,7 +258,7 @@ champsim::static_environment::static_environment(const runtime_config& cfg)
       memory(make_memory_backend(cfg, {&channels.at(llc_to_dram_chan(defs::num_cpus))})),
       vmem(champsim::data::bytes{configured_pte_page_size(cfg)}, configured_levels(cfg),
            time_quantum(cfg, memory->clocked_component().clock_period) * cfg.value<champsim::chrono::picoseconds::rep>("vmem.minor_fault_penalty", 200),
-           memory->size(), randomization(cfg), cfg.value<uint64_t>("vmem.synthetic_base", 0))
+           memory->size(), randomization(cfg), cfg.value<uint64_t>("vmem.synthetic_base", 0), cfg.value<bool>("vmem.shared_page_tables", false))
 {
   ptws.reserve(defs::num_cpus);
   for (std::size_t cpu = 0; cpu < defs::num_cpus; ++cpu) {

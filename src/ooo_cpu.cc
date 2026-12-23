@@ -184,11 +184,18 @@ bool O3_CPU::do_init_instruction(ooo_model_instr& arch_instr)
 {
   // Validate before DIB hits or store forwarding can bypass the cache path.
   if (trace_vmem != nullptr && use_trace_pa) {
+    auto validate = [&](champsim::address va, champsim::address pa, unsigned width) {
+      trace_vmem->validate_trace_pa(pa, width);
+      if (trace_vmem->shared_page_tables && arch_instr.explicit_asid) {
+        const auto asid = static_cast<uint16_t>((arch_instr.asid[0] << 8) | arch_instr.asid[1]);
+        trace_vmem->observe_trace_mapping(cpu, asid, va, pa);
+      }
+    };
     if (arch_instr.arm_fetch_physical)
-      trace_vmem->validate_trace_pa(arch_instr.arm_fetch_pa, 4);
+      validate(arch_instr.ip, arch_instr.arm_fetch_pa, 4);
     for (const auto& fragment : arch_instr.arm_memory.fragments) {
       if (fragment.physical && !fragment.io)
-        trace_vmem->validate_trace_pa(fragment.pa, fragment.width);
+        validate(fragment.va, fragment.pa, fragment.width);
     }
   }
 

@@ -69,9 +69,11 @@ PageTableWalker::mshr_type::mshr_type(const request_type& req, std::size_t level
 auto PageTableWalker::handle_read(const request_type& handle_pkt, channel_type* ul) -> std::optional<mshr_type>
 {
   const auto asid = champsim::asid_value(handle_pkt.asid);
-  const auto root = vmem->get_pte_pa(handle_pkt.cpu, champsim::page_number{}, vmem->pt_levels, asid).first;
+  const champsim::page_number page{handle_pkt.address};
+  const bool shared = vmem->shares_page_table(handle_pkt.cpu, asid, page);
+  const auto root = vmem->get_pte_pa(handle_pkt.cpu, vmem->shared_page_tables ? page : champsim::page_number{}, vmem->pt_levels, asid).first;
   // Both the root and a cached child identify the level we are about to read.
-  pscl_entry walk_init{handle_pkt.address, root, vmem->pt_levels, handle_pkt.cpu, asid};
+  pscl_entry walk_init{handle_pkt.address, root, vmem->pt_levels, handle_pkt.cpu, asid, shared};
   for (auto& cache : pscl) {
     if (auto hit = cache.check_hit(walk_init); hit.has_value()) {
       walk_init.ptw_addr = hit->ptw_addr;
@@ -114,8 +116,10 @@ auto PageTableWalker::handle_fill(const mshr_type& fill_mshr) -> std::optional<m
 
   auto level = std::find(pscl_levels.begin(), pscl_levels.end(), fill_mshr.translation_level + 1);
   if (level != pscl_levels.end()) {
+    const auto asid = champsim::asid_value(fill_mshr.asid);
+    const bool shared = vmem->shares_page_table(fill_mshr.cpu, asid, champsim::page_number{fill_mshr.v_address});
     pscl.at(static_cast<std::size_t>(std::distance(pscl_levels.begin(), level)))
-        .fill({fill_mshr.v_address, *fill_mshr.data, fill_mshr.translation_level, fill_mshr.cpu, champsim::asid_value(fill_mshr.asid)});
+        .fill({fill_mshr.v_address, *fill_mshr.data, fill_mshr.translation_level, fill_mshr.cpu, asid, shared});
   }
 
   mshr_type fwd_mshr = fill_mshr;

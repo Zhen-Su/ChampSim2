@@ -41,6 +41,7 @@ class PageTableWalker : public champsim::operable
     std::size_t level;
     uint32_t cpu = 0;
     uint16_t asid = 0xffff;
+    bool shared = false;
   };
 
   struct pscl_indexer {
@@ -50,7 +51,7 @@ class PageTableWalker : public champsim::operable
 
   struct pscl_tagger {
     champsim::data::bits shamt;
-    auto operator()(const pscl_entry& entry) const { return std::tuple{entry.cpu, entry.asid, entry.vaddr.slice_upper(shamt)}; }
+    auto operator()(const pscl_entry& entry) const { return std::tuple{entry.cpu, entry.asid, entry.shared, entry.vaddr.slice_upper(shamt)}; }
   };
 
   using pscl_type = champsim::lru_table<pscl_entry, pscl_indexer, pscl_tagger>;

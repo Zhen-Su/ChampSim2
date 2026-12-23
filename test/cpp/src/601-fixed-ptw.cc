@@ -2,6 +2,7 @@
 #include <catch.hpp>
 #include <initializer_list>
 #include <memory>
+#include <string>
 #include <string_view>
 
 #include "static_environment.h"
@@ -23,7 +24,10 @@ struct fixed_ptw_fixture {
     cfg.set("pmem.bank_rows=64");
     cfg.set("vmem.randomization=false");
     cfg.set("vmem.minor_fault_penalty=9999");
-    cfg.set("ptw.cpu0_ptw.model=fixed");
+    // A detailed peer would allocate its root before the first fixed access
+    // and shift every expected physical address in a multicore build.
+    for (std::size_t cpu = 0; cpu < champsim::defs::num_cpus; ++cpu)
+      cfg.set("ptw.cpu" + std::to_string(cpu) + "_ptw.model=fixed");
     for (auto value : overrides) {
       cfg.set(value);
     }

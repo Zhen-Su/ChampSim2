@@ -147,7 +147,7 @@ public:
   std::vector<std::optional<LSQ_ENTRY>> LQ;
   std::deque<LSQ_ENTRY> SQ;
   bool use_trace_pa = true;
-  const VirtualMemory* trace_vmem = nullptr;
+  VirtualMemory* trace_vmem = nullptr;
   unsigned mmio_latency = 100;
   champsim::aarch64::execution_model arm_execution;
   bool arm_ordering = true;

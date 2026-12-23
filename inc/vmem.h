@@ -22,6 +22,7 @@
 #include <map>
 #include <optional>
 #include <random>
+#include <set>
 #include <tuple>
 
 #include "address.h"
@@ -36,14 +37,19 @@ class VirtualMemory
 {
 private:
   std::map<std::tuple<uint32_t, uint16_t, champsim::page_number>, champsim::page_number> vpage_to_ppage_map;
-  std::map<std::tuple<uint32_t, uint16_t, std::size_t, champsim::address_slice<champsim::dynamic_extent>>, champsim::address> page_table;
+  std::map<std::tuple<bool, uint32_t, uint16_t, std::size_t, champsim::address_slice<champsim::dynamic_extent>>, champsim::address> page_table;
+  std::map<std::pair<uint16_t, champsim::page_number>, champsim::page_number> trace_pages;
+  std::set<std::tuple<uint32_t, uint16_t, champsim::page_number>> traced_by_cpu;
   std::optional<uint64_t> randomization_seed;
   const champsim::data::bytes physical_capacity;
 
 public:
   // Nonzero reserves [0, synthetic_base) exclusively for traced guest RAM.
   const uint64_t synthetic_base;
+  const bool shared_page_tables;
   void validate_trace_pa(champsim::address pa, unsigned width) const;
+  void observe_trace_mapping(uint32_t cpu, uint16_t asid, champsim::address va, champsim::address pa);
+  [[nodiscard]] bool shares_page_table(uint32_t cpu, uint16_t asid, champsim::page_number page) const;
 
   const champsim::chrono::clock::duration minor_fault_penalty;
   const std::size_t pt_levels;
@@ -76,7 +82,8 @@ public:
   VirtualMemory(champsim::data::bytes page_table_page_size, std::size_t page_table_levels, champsim::chrono::clock::duration minor_penalty,
                 champsim::data::bytes physical_capacity_);
   VirtualMemory(champsim::data::bytes page_table_page_size, std::size_t page_table_levels, champsim::chrono::clock::duration minor_penalty,
-                champsim::data::bytes physical_capacity_, std::optional<uint64_t> randomization_seed_, uint64_t synthetic_base_ = 0);
+                champsim::data::bytes physical_capacity_, std::optional<uint64_t> randomization_seed_, uint64_t synthetic_base_ = 0,
+                bool shared_page_tables_ = false);
 
   // Compatibility overloads for callers that own a legacy memory controller.
   VirtualMemory(champsim::data::bytes page_table_page_size, std::size_t page_table_levels, champsim::chrono::clock::duration minor_penalty,

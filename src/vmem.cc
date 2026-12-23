@@ -55,13 +55,17 @@ champsim::data::bytes synthetic_capacity(champsim::data::bytes value, uint64_t b
 } // namespace
 
 VirtualMemory::VirtualMemory(champsim::data::bytes page_table_page_size, std::size_t page_table_levels, champsim::chrono::clock::duration minor_penalty,
-                             champsim::data::bytes physical_capacity_, std::optional<uint64_t> randomization_seed_, uint64_t synthetic_base_)
+                             champsim::data::bytes physical_capacity_, std::optional<uint64_t> randomization_seed_, uint64_t synthetic_base_,
+                             bool shared_page_tables_)
     : randomization_seed(randomization_seed_), physical_capacity(synthetic_capacity(physical_capacity_, synthetic_base_)), synthetic_base(synthetic_base_),
-      minor_fault_penalty(minor_penalty), pt_levels(page_table_levels), pte_page_size(validated_pte_page_size(page_table_page_size)),
+      shared_page_tables(shared_page_tables_), minor_fault_penalty(minor_penalty), pt_levels(page_table_levels),
+      pte_page_size(validated_pte_page_size(page_table_page_size)),
       active_pte_page(champsim::address{synthetic_base}),
       next_pte_page(
           champsim::dynamic_extent{champsim::data::bits{LOG2_PAGE_SIZE}, champsim::data::bits{champsim::lg2(champsim::data::bytes{pte_page_size}.count())}}, 0)
 {
+  if (shared_page_tables && synthetic_base == 0)
+    throw std::invalid_argument{"vmem.shared_page_tables requires a nonzero vmem.synthetic_base to separate guest and synthetic pages"};
   champsim::page_number last_vpage{
       champsim::lowest_address_for_size(champsim::data::bytes{PAGE_SIZE + champsim::ipow(pte_page_size.count(), static_cast<unsigned>(pt_levels))})};
   champsim::data::bits required_bits{LOG2_PAGE_SIZE + champsim::lg2(last_vpage.to<uint64_t>())};
@@ -101,6 +105,24 @@ void VirtualMemory::validate_trace_pa(champsim::address pa, unsigned width) cons
                                          "increase the boundary and simulated DRAM capacity or disable address partitioning",
                                          start, width, synthetic_base)};
   }
+}
+
+void VirtualMemory::observe_trace_mapping(uint32_t cpu, uint16_t asid, champsim::address va, champsim::address pa)
+{
+  if (!shared_page_tables)
+    return;
+  const champsim::page_number vpn{va}, ppn{pa};
+  if (champsim::page_offset{va} != champsim::page_offset{pa})
+    throw std::runtime_error{"vmem.shared_page_tables requires matching guest VA and PA page offsets"};
+  const auto [entry, inserted] = trace_pages.try_emplace(std::pair{asid, vpn}, ppn);
+  if (!inserted && entry->second != ppn)
+    throw std::runtime_error{fmt::format("vmem.shared_page_tables: conflicting guest PA for ASID {} VA {:#x} on CPU {}", asid, va.to<uint64_t>(), cpu)};
+  traced_by_cpu.emplace(cpu, asid, vpn);
+}
+
+bool VirtualMemory::shares_page_table(uint32_t cpu, uint16_t asid, champsim::page_number page) const
+{
+  return shared_page_tables && traced_by_cpu.count({cpu, asid, page}) != 0;
 }
 
 void VirtualMemory::populate_pages()
@@ -180,7 +202,9 @@ std::pair<champsim::address, champsim::chrono::clock::duration> VirtualMemory::g
                                                                                      uint16_t asid)
 {
   champsim::dynamic_extent pte_table_entry_extent{champsim::address::bits, shamt(level + 1)};
-  const auto key = std::tuple{cpu_num, asid, level, champsim::address_slice{pte_table_entry_extent, vaddr}};
+  // Only the synthetic table frames are shared. Fallback data pages remain per CPU.
+  const bool shared = shares_page_table(cpu_num, asid, vaddr);
+  const auto key = std::tuple{shared, shared ? 0u : cpu_num, asid, level, champsim::address_slice{pte_table_entry_extent, vaddr}};
   // With a hard upper bound, acquire the next table frame on first use.
   // Using the last slot or revisiting an existing PTE must still succeed.
   if (synthetic_base != 0 && !page_table.empty() && next_pte_page.to<uint64_t>() == 0 && page_table.find(key) == page_table.end()) {
