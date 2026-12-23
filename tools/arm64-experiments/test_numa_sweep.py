@@ -3,9 +3,10 @@ import io
 from pathlib import Path
 import struct
 import tempfile
+from types import SimpleNamespace
 import unittest
 
-from numa_sweep import check_elf, normalize, placement
+from numa_sweep import check_elf, normalize, placement, run, verify_samples
 from query_preparation import PAGE, SIZES, page_map, prepare_lines, query_objects
 
 
@@ -40,6 +41,69 @@ class BindingTest(unittest.TestCase):
             elf.write_bytes(b'changed')
             with self.assertRaises(ValueError):
                 check_elf(root, record)
+
+    def test_check_all_sample_bindings_before_replay(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'query').write_bytes(b'elf')
+            (root / 'SHA256SUMS').write_text(hashlib.sha256(b'elf').hexdigest() + '  query\n')
+            args = SimpleNamespace(capture=root, samples=root, cpu=44, anchor_local=True)
+            data = ('sample,checksum,cycles,instructions,branch_misses,l1d_read_misses\n' +
+                    ''.join(f'{i},42,{100 + i},210,,\n' for i in range(7)))
+            for node in (0, 3):
+                (root / f'{node}.policy').write_text(self.policy.replace('membind: 3', f'membind: {node}'))
+                (root / f'{node}.csv').write_text(data)
+            self.assertEqual(verify_samples(args, [3, 0], 42, 200), (0, {0: 103, 3: 103}))
+            for nodes in ([3], [0]):
+                with self.assertRaisesRegex(ValueError, 'local node'):
+                    verify_samples(args, nodes, 42, 200)
+            for policy in (self.policy.replace('44 ', '45 '), self.policy.replace('cpubind: 0', 'cpubind: 2')):
+                (root / '3.policy').write_text(policy)
+                with self.assertRaises(ValueError):
+                    verify_samples(args, [0, 3], 42, 200)
+            (root / '3.policy').write_text(self.policy)
+            for bad in (data.rsplit('\n', 2)[0], data.replace('42,', '43,', 1)):
+                (root / '0.csv').write_text(bad)
+                with self.assertRaises(ValueError):
+                    verify_samples(args, [3, 0], 42, 200)
+
+
+class LocalAnchorTest(unittest.TestCase):
+    def setUp(self):
+        self.rows = [dict(workload='query', phase=phase, native_cpu=44, cpu_node=2, native_samples=7,
+                          memory_node=node, native_cycles='101' if node == 2 else '120', sim_cycles=str(sim))
+                     for phase, node, sim in [('cold', 0, 150), ('warm', 2, 80), ('cold', 2, 100), ('warm', 0, 84)]]
+
+    def test_predict_per_phase_and_leave_local_rows_unscored(self):
+        raw = [r.copy() for r in self.rows]
+        normalize(raw)
+        normalize(self.rows, anchor_local=True)
+        self.assertEqual([r['anchored_cycles'] for r in self.rows], [152, '', '', 106])
+        self.assertEqual([r['anchored_error_pct'] for r in self.rows], [26.666667, '', '', -11.666667])
+        for original, row in zip(raw, self.rows):
+            self.assertNotIn('anchored_cycles', original)
+            self.assertEqual({k: row[k] for k in original}, original)
+
+    def test_remote_measurement_does_not_change_prediction(self):
+        for row in self.rows:
+            if row['memory_node'] == 0:
+                row['native_cycles'] = '200'
+        normalize(self.rows, anchor_local=True)
+        self.assertEqual([r['anchored_cycles'] for r in self.rows], [152, '', '', 106])
+        self.assertEqual([r['anchored_error_pct'] for r in self.rows], [-24, '', '', -47])
+
+    def test_reject_partial_or_inconsistent_pairs(self):
+        with self.assertRaisesRegex(ValueError, '--samples'):
+            run(SimpleNamespace(anchor_local=True, samples=None))
+        for rows in (self.rows[:-1], self.rows[1:], self.rows + [self.rows[0]]):
+            with self.assertRaises(ValueError):
+                normalize(rows, anchor_local=True)
+        for field, value in [('native_cpu', 45), ('cpu_node', 0), ('workload', 'deflate'), ('native_samples', 6),
+                             ('native_cycles', '201'), ('sim_cycles', '0')]:
+            rows = [r.copy() for r in self.rows]
+            rows[2][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                normalize(rows, anchor_local=True)
 
 
 class PreparedQueryTest(unittest.TestCase):

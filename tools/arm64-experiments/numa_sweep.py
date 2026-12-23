@@ -67,10 +67,21 @@ def replay_prepared_query(args, cfg, samples, out, prime):
         csv.writer(f).writerows(records)
 
 
-def normalize(rows):
+def normalize(rows, anchor_local=False):
     # Normalize within the same cache state. A subset of nodes may omit
     # the local baseline, in which case no relative comparison is justified.
     local = {row['phase']: row for row in rows if row['memory_node'] == row['cpu_node']}
+    if anchor_local:
+        bindings = {(r['workload'], r['native_cpu'], r['cpu_node'], int(r['native_samples'])) for r in rows}
+        check(len(bindings) == 1 and int(rows[0]['native_samples']) == 7, 'expected one CPU and seven samples per node')
+        nodes = {r['memory_node'] for r in rows}
+        phases = {r['phase'] for r in rows}
+        check(len(nodes) > 1 and local.keys() == phases, 'expected local and remote samples for each phase')
+        pairs = {(r['memory_node'], r['phase']) for r in rows}
+        check(len(pairs) == len(rows) == len(nodes) * len(phases), 'duplicate or incomplete node/phase results')
+        check(len({(r['memory_node'], int(r['native_cycles'])) for r in rows}) == len(nodes),
+              'PMU baseline changed between phases')
+        check(all(int(r['native_cycles']) > 0 and int(r['sim_cycles']) > 0 for r in rows), 'expected positive cycles')
     for row in rows:
         base = local.get(row['phase'])
         if base is None:
@@ -80,10 +91,31 @@ def normalize(rows):
         sim = 100 * (int(row['sim_cycles']) / int(base['sim_cycles']) - 1)
         row.update(native_slowdown_pct=round(hw, 6), sim_slowdown_pct=round(sim, 6),
                    slowdown_error_pp=round(sim - hw, 6))
+        if anchor_local:
+            row.update(anchored_cycles='', anchored_error_pct='')
+            if row is not base:
+                # Scale by the unrounded simulated ratio. Remote PMU cycles only score the prediction.
+                denominator = int(base['sim_cycles'])
+                cycles = (int(base['native_cycles']) * int(row['sim_cycles']) + denominator // 2) // denominator
+                row.update(anchored_cycles=cycles, anchored_error_pct=round(100 * (cycles / int(row['native_cycles']) - 1), 6))
+
+
+def verify_samples(args, nodes, checksum, count):
+    check_elf(args.capture, args.samples / 'SHA256SUMS')
+    source = None
+    medians = {}
+    for node in nodes:
+        current = placement((args.samples / f'{node}.policy').read_text(), args.cpu, node)
+        check(source in (None, current), 'CPU node changed between samples')
+        source = current
+        medians[node] = native(args.samples / f'{node}.csv', checksum, count)[1]
+    if args.anchor_local:
+        check(source in nodes and len(nodes) > 1, '--anchor-local requires the local node and at least one remote node')
+    return source, medians
 
 
 def compare_nodes(args, nodes, checksum, count, workload):
-    check_elf(args.capture, args.samples / 'SHA256SUMS')
+    source, medians = verify_samples(args, nodes, checksum, count)
     config = args.profile.read_text() + '\n' + (ROOT / 'configs/kunpeng-numa.toml').read_text()
     phases = [('cold', 'cold'), ('warm', 'warm')]
     prime = None
@@ -98,14 +130,8 @@ def compare_nodes(args, nodes, checksum, count, workload):
             # Use the already verified full pass and record its provenance.
             phases.append(('prepared', 'warm'))
     rows = []
-    source = None
     for node in nodes:
-        policy = (args.samples / f'{node}.policy').read_text()
-        current = placement(policy, args.cpu, node)
-        check(source in (None, current), 'CPU node changed between samples')
-        source = current
         report = args.samples / f'{node}.csv'
-        native(report, checksum, count)
         cfg = args.output / f'n{node}.toml'
         cfg.write_text(config + f'\ncpu_to_node="{source}"\nmemory_policy="fixed"\nfixed_node={node}\n')
         out = args.output / f'node{node}'
@@ -116,6 +142,7 @@ def compare_nodes(args, nodes, checksum, count, workload):
         for phase, origin in phases:
             with (out / f'{origin}.csv').open(newline='') as f:
                 hw, sim = csv.DictReader(f)
+            check(int(hw['cycles']) == medians[node], 'replay PMU cycles differ from the verified sample set')
             result = tomllib.loads((out / f'{origin}-n{node}.toml').read_text())
             actual = result['config']['cache']['cpu0_l2c'].get('prime_lines', '')
             check(actual == (str(prime) if origin == 'prepared' else ''), 'unexpected L2 initial state')
@@ -132,7 +159,7 @@ def compare_nodes(args, nodes, checksum, count, workload):
                              local_requests=local, remote_requests=remote,
                              state_source='prepare_l2' if origin == 'prepared' else origin,
                              prime_lines=line_count if origin == 'prepared' else 0))
-    normalize(rows)
+    normalize(rows, anchor_local=args.anchor_local)
     with (args.output / 'summary.csv').open('x', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
@@ -140,6 +167,7 @@ def compare_nodes(args, nodes, checksum, count, workload):
 
 
 def run(args):
+    check(not args.anchor_local or args.samples, '--anchor-local requires --samples')
     args.capture = args.capture.resolve()
     nodes = [int(n) for n in args.nodes.split(',')]
     check(len(set(nodes)) == len(nodes) and all(0 <= n < 4 for n in nodes), 'choose distinct nodes 0..3')
@@ -162,6 +190,8 @@ if __name__ == '__main__':
     parser.add_argument('--cpu', type=int, required=True, help='native logical CPU number')
     parser.add_argument('--nodes', default='0,1,2,3', help='comma-separated memory nodes')
     parser.add_argument('--samples', type=Path, help='replay this native sample directory instead of measuring')
+    parser.add_argument('--anchor-local', action='store_true',
+                        help='estimate remote cycles from the same CPU local PMU median and simulated remote/local ratio')
     parser.add_argument('--binary', type=Path, default=ROOT / 'bin/champsim')
     parser.add_argument('--profile', type=Path, default=ROOT / 'configs/kunpeng.toml',
                         help='single-core base configuration without NUMA overrides')
