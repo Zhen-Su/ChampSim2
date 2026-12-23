@@ -37,13 +37,15 @@
 #include "vmem.h"
 
 CACHE::CACHE(CACHE&& other)
-    : operable(other), prefetch_asid(other.prefetch_asid), trace_peers(std::move(other.trace_peers)), directory(other.directory),
+    : operable(other), hit_responses(std::move(other.hit_responses)), prefetch_asid(other.prefetch_asid), trace_peers(std::move(other.trace_peers)),
+      directory(other.directory),
       directory_cpu(other.directory_cpu), initial_lines(std::move(other.initial_lines)), directory_level(other.directory_level),
 
       upper_levels(std::move(other.upper_levels)), lower_level(std::move(other.lower_level)), lower_translate(std::move(other.lower_translate)),
 
       cpu(other.cpu), NAME(std::move(other.NAME)), NUM_SET(other.NUM_SET), NUM_WAY(other.NUM_WAY), MSHR_SIZE(other.MSHR_SIZE), PQ_SIZE(other.PQ_SIZE),
-      HIT_LATENCY(other.HIT_LATENCY), FILL_LATENCY(other.FILL_LATENCY), OFFSET_BITS(other.OFFSET_BITS), block(std::move(other.block)), MAX_TAG(other.MAX_TAG),
+      HIT_LATENCY(other.HIT_LATENCY), FILL_LATENCY(other.FILL_LATENCY), hit_return_latency(other.hit_return_latency), OFFSET_BITS(other.OFFSET_BITS),
+      block(std::move(other.block)), MAX_TAG(other.MAX_TAG),
       MAX_FILL(other.MAX_FILL), prefetch_as_load(other.prefetch_as_load), match_offset_bits(other.match_offset_bits), virtual_prefetch(other.virtual_prefetch),
       track_writeback_cpu(other.track_writeback_cpu), perfect(other.perfect), vmem(other.vmem), pref_activate_mask(std::move(other.pref_activate_mask)),
 
@@ -58,6 +60,8 @@ CACHE::CACHE(CACHE&& other)
 auto CACHE::operator=(CACHE&& other) -> CACHE&
 {
   initial_lines = std::move(other.initial_lines);
+  hit_return_latency = other.hit_return_latency;
+  hit_responses = std::move(other.hit_responses);
   this->clock_period = other.clock_period;
   this->current_time = other.current_time;
   this->warmup = other.warmup;
@@ -428,9 +432,7 @@ bool CACHE::try_hit(const tag_lookup_type& handle_pkt)
       data = champsim::address{vmem->va_to_pa(handle_pkt.cpu, champsim::page_number{handle_pkt.address}, champsim::asid_value(handle_pkt.asid)).first};
     }
     response_type response{handle_pkt.address, handle_pkt.v_address, data, handle_pkt.pf_metadata, handle_pkt.instr_depend_on_me, handle_pkt.cpu, handle_pkt.asid};
-    for (auto* ret : handle_pkt.to_return) {
-      ret->push_back(response);
-    }
+    return_hit(handle_pkt, std::move(response));
 
     return true;
   }
@@ -463,9 +465,7 @@ bool CACHE::try_hit(const tag_lookup_type& handle_pkt)
     sim_stats.hits.increment(std::pair{handle_pkt.type, handle_pkt.cpu});
 
     response_type response{handle_pkt.address, handle_pkt.v_address, way->data, metadata_thru, handle_pkt.instr_depend_on_me, handle_pkt.cpu, handle_pkt.asid};
-    for (auto* ret : handle_pkt.to_return) {
-      ret->push_back(response);
-    }
+    return_hit(handle_pkt, std::move(response));
 
     if (handle_pkt.type == access_type::WRITE) {
       way->dirty = !is_shared_store(handle_pkt);
@@ -625,9 +625,28 @@ auto CACHE::initiate_tag_check(champsim::channel* ul)
   };
 }
 
+void CACHE::return_hit(const tag_lookup_type& packet, response_type response)
+{
+  // The line has already hit. Model only the data response flight, without
+  // occupying a tag port, allocating an MSHR or delaying a downstream miss.
+  if (!warmup && hit_return_latency.count() > 0 && !packet.to_return.empty()) {
+    hit_responses.push_back({current_time + hit_return_latency, std::move(response), packet.to_return});
+    return;
+  }
+  for (auto* ret : packet.to_return)
+    ret->push_back(response);
+}
+
 long CACHE::operate()
 {
   long progress{0};
+  while (!hit_responses.empty() && hit_responses.front().ready <= current_time) {
+    const auto& hit = hit_responses.front();
+    for (auto* ret : hit.destinations)
+      ret->push_back(hit.response);
+    hit_responses.pop_front();
+    ++progress;
+  }
 
   auto is_ready = [time = current_time](const auto& entry) {
     return entry.event_cycle <= time;

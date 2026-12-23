@@ -308,6 +308,7 @@ champsim::static_environment::static_environment(const runtime_config& cfg)
                           .virtual_prefetch(cfg.value<bool>("cache.llc.virtual_prefetch", false))
                           .perfect(cfg.value<bool>("cache.llc.perfect", false)));
   caches.back().track_writeback_cpu = cfg.value<bool>("numa.enabled", false);
+  caches.back().hit_return_latency = caches.back().clock_period * cfg.value<uint32_t>("cache.llc.hit_return_latency", 0);
 
   for (std::size_t cpu = 0; cpu < defs::num_cpus; ++cpu) {
     const auto dtlb = cache_key(cpu, "DTLB");

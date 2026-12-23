@@ -42,29 +42,29 @@ def probe(path):
     return (workload, int(first['kib']), placement, int(first['memory_node'])), reduction, costs
 
 
-def settings(paths, hit_overhead=None):
+def settings(paths, hit_baseline=None):
     require(len(set(p.resolve() for p in paths)) == len(paths) > 0, 'expected distinct input files')
     keys, reductions, costs = zip(*(probe(p) for p in paths))
     require(len(set(keys)) == 1, 'use one workload, footprint and node placement')
     retained = max(0, min(100, round(median(reductions))))
     result = [f'sim.warmup_retention_pct={retained}']
-    if hit_overhead is not None:
-        require(keys[0][0] == 'chase' and hit_overhead >= 0, 'hit calibration requires a dependent chase and nonnegative overhead')
-        # With the current cache builder, latency is divided equally between
-        # tag lookup (the part seen on a hit) and fill. Do not fit DRAM misses.
-        hit = round(median(v for group in costs for v in group)) - hit_overhead
-        require(hit > 0, 'chain too short for the specified overhead')
-        result.append(f'cache.llc.latency={2 * hit}')
+    if hit_baseline is not None:
+        require(keys[0][0] == 'chase' and hit_baseline > 0, 'hit calibration requires a dependent chase and positive baseline')
+        # Subtract the modeled hot-chain cost with hit_return_latency=0.
+        # The residual delays LLC data hits without changing the miss path.
+        hit = round(median(v for group in costs for v in group)) - hit_baseline
+        require(hit >= 0, 'chain too short for the specified baseline')
+        result.append(f'cache.llc.hit_return_latency={hit}')
     return result
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('samples', nargs='+', type=Path, help='CSV files from separate calibration runs')
-    parser.add_argument('--hit-overhead', type=int, help='only for a cache-resident chase, cycles outside the LLC tag lookup')
+    parser.add_argument('--hit-baseline', type=int, help='simulated cycles per resident chase step with zero hit return delay')
     args = parser.parse_args()
     try:
-        for setting in settings(args.samples, args.hit_overhead):
+        for setting in settings(args.samples, args.hit_baseline):
             print(setting)
     except (OSError, ValueError, TypeError, KeyError, csv.Error) as exc:
         sys.exit(f'calibration failed: {exc}')

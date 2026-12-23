@@ -105,6 +105,40 @@ struct coherent_pair {
 };
 } // namespace
 
+TEST_CASE("LLC hit return time delays only timed responses and leaves misses unchanged", "[cache][hit-return]")
+{
+  auto run = [](bool hit, bool warm, int delay) {
+    channel upper, lower;
+    CACHE cache{champsim::cache_builder{champsim::defaults::default_llc}.sets(1).ways(1).upper_levels({&upper}).lower_level(&lower)};
+    cache.initialize();
+    cache.warmup = warm;
+    cache.hit_return_latency = cache.clock_period * delay;
+    cache.block.front().valid = hit;
+    cache.block.front().address = shared_pa;
+    cache.block.front().data = champsim::address{0xdead};
+    auto pkt = access_packet(0, access_type::LOAD);
+    pkt.is_translated = true;
+    REQUIRE(upper.add_rq(pkt));
+    int cycle = 0;
+    while (cycle < 100 && upper.returned.empty()) {
+      cache._operate();
+      ++cycle;
+      while (!lower.RQ.empty()) {
+        REQUIRE_FALSE(hit);
+        lower.returned.emplace_back(lower.RQ.front());
+        lower.RQ.pop_front();
+      }
+    }
+    REQUIRE(upper.returned.size() == 1);
+    if (hit)
+      CHECK(upper.returned.front().data == champsim::address{0xdead});
+    return cycle;
+  };
+  CHECK(run(true, false, 17) == run(true, false, 0) + 17);
+  CHECK(run(true, true, 17) == run(true, true, 0));
+  CHECK(run(false, false, 17) == run(false, false, 0));
+}
+
 TEST_CASE_METHOD(coherent_pair, "Warmup retention is deterministic across copies and preserves dirty lines", "[cache][warmup]")
 {
   auto& first = env.l1[0];

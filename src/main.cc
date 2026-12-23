@@ -250,7 +250,10 @@ int main(int argc, char** argv) // NOLINT(bugprone-exception-escape)
       native_allowance.emplace(ticks, quantum);
     }
     if (!runtime_cfg.holds<int64_t>("sim.deadlock_cycle")) {
-      if (const auto delay = built_environment->memory_view().max_transport_delay() + built_environment->max_coherence_delay(); delay.count() > 0) {
+      auto delay = built_environment->memory_view().max_transport_delay() + built_environment->max_coherence_delay();
+      for (const CACHE& cache : built_environment->cache_view())
+        delay += cache.hit_return_latency;
+      if (delay.count() > 0) {
         auto tick = champsim::chrono::picoseconds::max();
         for (const champsim::operable& op : built_environment->operable_view())
           tick = std::min(tick, op.clock_period);

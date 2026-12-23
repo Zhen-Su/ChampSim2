@@ -166,6 +166,13 @@ private:
   std::deque<tag_lookup_type> internal_PQ{};
   std::deque<tag_lookup_type> inflight_tag_check{};
   std::deque<tag_lookup_type> translation_stash{};
+  struct delayed_hit {
+    champsim::chrono::clock::time_point ready;
+    response_type response;
+    std::vector<std::deque<response_type>*> destinations;
+  };
+  std::deque<delayed_hit> hit_responses{};
+  void return_hit(const tag_lookup_type& packet, response_type response);
   std::array<uint8_t, 2> prefetch_asid{0xff, 0xff};
   std::vector<CACHE*> trace_peers;
   champsim::coherence_directory* directory = nullptr;
@@ -187,6 +194,7 @@ public:
   std::size_t PQ_SIZE;
   champsim::chrono::clock::duration HIT_LATENCY;
   champsim::chrono::clock::duration FILL_LATENCY;
+  champsim::chrono::clock::duration hit_return_latency{};
   champsim::data::bits OFFSET_BITS;
   set_type block{static_cast<typename set_type::size_type>(NUM_SET * NUM_WAY)};
   champsim::bandwidth::maximum_type MAX_TAG, MAX_FILL;

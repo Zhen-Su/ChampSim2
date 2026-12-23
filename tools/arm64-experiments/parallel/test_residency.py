@@ -30,7 +30,7 @@ class TestResidency(unittest.TestCase):
         b = self.sample('b', change=dict(ll_read_misses=70))
         self.assertEqual(settings([a, b]), ['sim.warmup_retention_pct=70'])
         self.assertEqual(settings([self.sample(workload='chase')], 26),
-                         ['sim.warmup_retention_pct=75', 'cache.llc.latency=52'])
+                         ['sim.warmup_retention_pct=75', 'cache.llc.hit_return_latency=26'])
 
     def test_rejects_inconsistent_references(self):
         for change in [dict(sample=0), dict(cpu=2), dict(checksum=7), dict(steps=0), dict(ll_read_misses=-1)]:
@@ -41,6 +41,6 @@ class TestResidency(unittest.TestCase):
         with self.assertRaises(ValueError):
             settings([self.sample()], 26)
         with self.assertRaises(ValueError):
-            settings([self.sample(workload='chase')], 52)
+            settings([self.sample(workload='chase')], 53)
         with self.assertRaises(ValueError):
             settings([self.sample(), self.sample()])
