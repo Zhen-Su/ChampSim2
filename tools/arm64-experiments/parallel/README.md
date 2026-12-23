@@ -77,9 +77,20 @@ cat "$out/comparison/summary.csv"
 
 ## 区分首次与重复访问
 
-`evaluate.py` 默认直接回放一次。对每核记录数相同的重复负载，指定 `--warmup-passes 1` 会在新输出目录拼接两份压缩帧，第一份预热，第二份计时。原文件保持不变。脚本核对实际退休指令数、每核完整用户区间与零次重开。`native_cycles` 仍取所有轮次的中位数。另看 `native_first_cycles` 和 `native_later_cycles`，分别是首轮和其余轮次的中位数对应的周期，双核先在每轮取两核周期的最大值。
+`evaluate.py` 默认用 `--memory-state auto`。这只影响本工具的并行微基准。使用仓库鲲鹏配置时，脚本按访问类型、线程所在节点、内存节点、工作集和步数匹配[独立探针](kunpeng-memory.csv)。匹配的 `chase` 和 `lookup` 预热一整轮再计时一轮。其他负载、探针未覆盖的输入和没有自备探针的自定义配置直接计时。原始 trace 保持不变。
 
-模拟器默认保留全部预热内容。设置 `sim.warmup_retention_pct` 为 0 到 100 的整数，可以在计时开始前按物理块号确定性地保留部分干净缓存行。各层和各核对同一个块的选择一致。脏行、TLB、在途事务及预测器不会被清空。取 0 仍与冷启动不同。部分保留只在非零预热时有效。
+| 选项 | 适用场景 |
+|---|---|
+| `--memory-state first` | 只计首轮，和真机首轮比较。匹配的标准 `lookup` 仍启用校准过的寄存器容量 |
+| `--memory-state repeated` | 只跑有匹配探针的重复访问，找不到匹配时报告错误 |
+| `--warmup-passes N` | 手动指定预热轮数，跳过探针估计和寄存器调整。不要与 `first` 或 `repeated` 合用 |
+| `--memory-probes FILE` | 换用自己的测量摘要。换机器时请重测，并核对 CPU、缓存和控制器配置 |
+
+匹配的标准 `lookup` 使用 176 个有效重命名寄存器。这个数值只对当前索引循环做过校准。多核微基准来自同一个进程，在已设置非零 `vmem.synthetic_base` 时默认打开 `vmem.shared_page_tables`。可用 `--set vmem.shared_page_tables=false` 关闭。模拟器独立运行时默认关闭。开启后，有显式 ASID 和可验证客体物理地址的页可共享模拟页表。不同核仍各自维护 TLB 和页表遍历缓存。同一 ASID 的同一虚页出现冲突映射会中止回放。
+
+预热要求各核记录数相等。脚本在新输出目录拼接压缩帧，检查每核实际退休指令数、完整用户区间与零次重开。`summary.csv` 记录实际选择的模式、预热轮数、两类保留比例、页表共享开关和使用的探针摘要指纹。双核先在每轮取两核周期的最大值。`native_cycles` 取所有轮次的中位数，`native_first_cycles` 为首轮周期，`native_later_cycles` 为后续轮次的中位数。
+
+模拟器默认保留全部预热内容。`sim.warmup_retention_pct` 控制计时前按物理块号保留的干净缓存行比例。`sim.warmup_pte_retention_pct` 可单独控制页表遍历填入的干净行，省略时沿用前者。两项均为 0 到 100 的整数，部分保留要求非零预热。自动重复模式保留预热结束时仍在缓存中的页表行。脏行、TLB、在途事务及预测器不会被清空。取 0 仍与冷启动不同。详见[本轮校准依据与误差](../../../docs/kunpeng-memory/README.md)。
 
 需要估计保留比例时，在鲲鹏上单独编译读未命中探针，并用相同节点放置、独立步数采集。示例使用单核和本地内存，CPU 号按实际拓扑修改。另选新的输出目录，保留原始采集程序与校验文件。
 
@@ -92,9 +103,14 @@ gcc -std=c11 -O3 -Wall -Wextra -Werror -no-pie -pthread -march=armv8-a \
 for steps in 6144 10240; do
   nice -n 19 "$p/probe" native lookup 44 44 65536 "$steps" 9 > "$p/$steps.csv"
 done
+python3 "$tool/memory_profile.py" "$p/6144.csv" "$p/10240.csv" -o "$p/profile.csv"
+python3 "$tool/evaluate.py" "$data/suite/smalllookup1" "$data/samples/smalllookup1-44" \
+  --binary "$sim1" --memory-state repeated --memory-probes "$p/profile.csv" -o "$p/auto"
+
+# 只应用数据行保留比例的手动对照
 setting=$(python3 "$tool/residency.py" "$p/6144.csv" "$p/10240.csv")
 python3 "$tool/evaluate.py" "$data/suite/smalllookup1" "$data/samples/smalllookup1-44" \
-  --binary "$sim1" --warmup-passes 1 --set "$setting" -o "$p/repeat"
+  --binary "$sim1" --warmup-passes 1 --set "$setting" --set sim.warmup_pte_retention_pct=100 -o "$p/repeat"
 ```
 
 探针要求两个辅助计数器均可用。脚本对每轮的 `ll_read_misses` 跨线程求和，计算相对首轮的后续中位降幅，跨文件取中位数、四舍五入并限制在 0 至 100。该比例只是可复现的近似值，受翻译、共享资源和计数器定义影响。每组文件必须有相同的访问类型、工作集大小和节点放置。不要用待评分的周期反推参数。

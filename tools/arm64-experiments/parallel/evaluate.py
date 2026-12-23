@@ -12,6 +12,7 @@ import sys
 import tomllib
 
 from native import sha256
+from memory_profile import DEFAULT as MEMORY_PROBES, repeat_settings
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'tools/autochamp'))
@@ -137,6 +138,33 @@ def check_windows(doc, log, counts, warmup):
               f'cpu{i} did not replay the exact physical user window')
 
 
+def memory_state(args, meta, nodes, home, profile):
+    # Both workers here come from the same captured Linux process. Other
+    # users of the simulator still get private page tables by default.
+    if len(nodes) > 1 and profile.get('vmem', {}).get('synthetic_base', 0):
+        profile['vmem'].setdefault('shared_page_tables', True)
+    check(args.memory_state == 'auto' or args.warmup_passes is None,
+          'choose either --memory-state or --warmup-passes')
+    if args.warmup_passes is not None:
+        return 'manual', args.warmup_passes, {}
+    standard = all(getattr(args, key).resolve() == ROOT / 'configs' / filename for key, filename in
+                   [('profile', 'kunpeng.toml'), ('numa', 'kunpeng-numa.toml'), ('coherence', 'kunpeng-coherence.toml')])
+    if not standard and args.memory_probes == MEMORY_PROBES:
+        check(args.memory_state != 'repeated', 'provide matching --memory-probes for a custom configuration')
+        return 'first', 0, {}
+    estimates = repeat_settings(meta['workload'], nodes, home, meta['kib'], meta['steps'], args.memory_probes)
+    if estimates is None:
+        check(args.memory_state != 'repeated', 'no matching probes for this footprint, placement and access pattern')
+        return 'first', 0, {}
+    if standard and meta['workload'] == 'lookup':
+        # Effective rename capacity measured on independent streaming index
+        # loops. Do not apply it to other programs or custom CPU profiles.
+        profile['ooo_cpu']['cpu0']['register_file_size'] = 176
+    if args.memory_state == 'first':
+        return 'first', 0, {}
+    return 'repeated', 1, estimates
+
+
 def evaluate(args):
     meta, nodes, home, counts, traces, samples, rounds = validate(args.capture, args.native)
     cores = len(nodes)
@@ -145,14 +173,15 @@ def evaluate(args):
     topology = tomllib.loads(args.numa.read_text())['numa']
     check(topology['enabled'] and 0 <= home < topology['nodes'], 'native memory node outside the simulated topology')
     mapping = ','.join(map(str, nodes))
+    state, passes, estimates = memory_state(args, meta, nodes, home, profile)
     config = expand(profile, cores, mapping, topology['nodes'])
     if args.livelock_period is not None:
         check(args.livelock_period > 0, 'livelock period must be positive')
     # -w is shared by all cores. Padding or truncating a shorter trace would
     # move the measured window relative to its original marker boundaries.
-    check(args.warmup_passes >= 0, 'warmup passes must be nonnegative')
-    check(not args.warmup_passes or len(set(counts)) == 1, 'whole-pass warmup requires equal trace lengths')
-    warmup = counts[0] * args.warmup_passes
+    check(passes >= 0, 'warmup passes must be nonnegative')
+    check(not passes or len(set(counts)) == 1, 'whole-pass warmup requires equal trace lengths')
+    warmup = counts[0] * passes
     check(warmup + max(counts) < 1 << 63, 'replay length exceeds the simulator limit')
     for setting in args.overrides:
         key, _, value = setting.partition('=')
@@ -160,14 +189,16 @@ def evaluate(args):
         check(key.strip() not in ('numa.cpu_to_node', 'numa.memory_policy', 'numa.fixed_node'),
               'cannot override native NUMA placement')
     out.mkdir(parents=True, exist_ok=False)
-    if args.warmup_passes:
-        traces = [repeated_trace(t, out, args.warmup_passes) for t in traces]
+    if passes:
+        traces = [repeated_trace(t, out, passes) for t in traces]
     (out / 'cores.toml').write_text(config)
     cmd = [args.binary.resolve(), '--config', out / 'cores.toml', '--config', args.numa.resolve()]
     if cores > 1:
         cmd.extend(['--config', args.coherence.resolve()])
     if args.livelock_period is not None:
         cmd.extend(['--set', f'sim.livelock_period={args.livelock_period}'])
+    for key, value in estimates.items():
+        cmd.extend(['--set', f'{key}={value}'])
     for setting in args.overrides:
         cmd.extend(['--set', setting])
     cmd.extend(['--set', f'numa.cpu_to_node={mapping}', '--set', 'numa.memory_policy=fixed',
@@ -219,7 +250,12 @@ def evaluate(args):
     for key in ('transfers', 'remote_transfers', 'ownership_changes', 'false_sharing_candidates', 'remote_bytes',
                 'combined_stores', 'interlocked_forwards', 'forward_wait_ps'):
         row[key] = roi['coherence'][key] if cores > 1 else None
-    row.update(warmup_passes=args.warmup_passes,
+    cfg = doc['config']
+    row.update(warmup_passes=passes, memory_state=state,
+               shared_page_tables=cfg['vmem'].get('shared_page_tables', False),
+               retention_pct=cfg.get('sim', {}).get('warmup_retention_pct', 100) if passes else '',
+               pte_retention_pct=cfg.get('sim', {}).get('warmup_pte_retention_pct', 100) if passes else '',
+               probe_sha256=sha256(args.memory_probes) if estimates else '',
                first_cycle_error_pct=error(max(cycles), row['native_first_cycles']),
                later_cycle_error_pct=error(max(cycles), row['native_later_cycles']))
     for name, records in [('cores', per_core), ('rounds', rounds), ('summary', [row])]:
@@ -240,8 +276,11 @@ def parse_args(argv=None):
     p.add_argument('--coherence', type=Path, default=ROOT / 'configs/kunpeng-coherence.toml')
     p.add_argument('--timeout', type=int, default=300)
     p.add_argument('--livelock-period', type=int, help='allow longer IPC windows for dependent memory chains')
-    p.add_argument('--warmup-passes', type=int, default=0, metavar='N',
-                   help='warm up with N complete passes before measuring one pass (requires equal lengths)')
+    p.add_argument('--memory-state', choices=['auto', 'first', 'repeated'], default='auto',
+                   help='auto uses independent repeat probes for supported reads and first-pass replay otherwise')
+    p.add_argument('--memory-probes', type=Path, default=MEMORY_PROBES, help='calibration CSV from memory_profile.py')
+    p.add_argument('--warmup-passes', type=int, metavar='N',
+                   help='manual warmup with N complete passes, bypassing the automatic probe profile')
     p.add_argument('--set', dest='overrides', action='append', default=[], metavar='KEY=VALUE',
                    help='override a simulator setting in command-line order, preserving native placement')
     p.add_argument('-o', '--output', required=True, type=Path)
