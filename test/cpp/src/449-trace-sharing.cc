@@ -167,6 +167,36 @@ TEST_CASE_METHOD(coherent_pair, "Warmup retention is deterministic across copies
   CHECK(std::none_of(first.block.begin() + 1, first.block.end(), [](const auto& line) { return line.valid; }));
 }
 
+TEST_CASE_METHOD(coherent_pair, "Warmup residency can retain a recent working set per requesting core", "[cache][warmup]")
+{
+  auto& cache = env.l1[0];
+  REQUIRE_THROWS_AS(cache.retain_warmup_lines(100, 100, {0, 101}), std::invalid_argument);
+  REQUIRE(cache.block.size() >= 12);
+  for (std::size_t i = 0; i < 12; ++i) {
+    auto& line = cache.block[i];
+    line.address = champsim::address{(12 - i) * 64};
+    line.valid = true;
+    line.cpu = static_cast<uint32_t>(i % 2);
+    line.warmup_touch = i + 1;
+  }
+  cache.block[0].dirty = true;
+  cache.block[1].page_table = true;
+  cache.block[2].page_table = true;
+  cache.block[3].cpu = 2;
+  SECTION("each stream has its own quota and unlisted CPUs use the fallback")
+  {
+    cache.retain_warmup_lines(100, 100, {50, 25}, true);
+    for (std::size_t i = 0; i < 12; ++i)
+      CHECK(cache.block[i].valid == (i < 4 || i == 8 || i >= 10));
+  }
+  SECTION("extreme quotas do not discard dirty data")
+  {
+    cache.retain_warmup_lines(0, 0, {0, 100});
+    for (std::size_t i = 0; i < 12; ++i)
+      CHECK(cache.block[i].valid == (i == 0 || (i >= 5 && i % 2 == 1)));
+  }
+}
+
 TEST_CASE_METHOD(coherent_pair, "Warmup can retain page table lines separately from ordinary data", "[cache][warmup]")
 {
   auto& cache = env.l1[0];

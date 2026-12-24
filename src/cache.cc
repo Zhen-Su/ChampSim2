@@ -362,6 +362,8 @@ bool CACHE::handle_fill(const fill_type& fill)
       directory->install(fill.address, directory_cpu, directory_level);
     }
     *way = fill_block(fill, metadata_thru);
+    if (warmup)
+      way->warmup_touch = static_cast<uint64_t>(current_time.time_since_epoch().count());
     if (track_writeback_cpu && way->dirty)
       way->cpu = fill.write_cpu;
   }
@@ -463,6 +465,8 @@ bool CACHE::try_hit(const tag_lookup_type& handle_pkt)
                                 hit);
 
   if (hit) {
+    if (warmup)
+      way->warmup_touch = static_cast<uint64_t>(current_time.time_since_epoch().count());
     sim_stats.hits.increment(std::pair{handle_pkt.type, handle_pkt.cpu});
 
     response_type response{handle_pkt.address, handle_pkt.v_address, way->data, metadata_thru, handle_pkt.instr_depend_on_me, handle_pkt.cpu, handle_pkt.asid};
@@ -861,26 +865,46 @@ uint64_t CACHE::get_way(uint64_t address, uint64_t /*unused set index*/) const
 }
 // LCOV_EXCL_STOP
 
-void CACHE::retain_warmup_lines(unsigned percent, unsigned pte_percent)
+void CACHE::retain_warmup_lines(unsigned percent, unsigned pte_percent, const std::vector<unsigned>& by_cpu, bool keep_recent)
 {
-  if (percent > 100 || pte_percent > 100)
+  if (percent > 100 || pte_percent > 100 || std::any_of(by_cpu.begin(), by_cpu.end(), [](auto pct) { return pct > 100; }))
     throw std::invalid_argument{"warmup retention must be in [0,100]"};
-  if (vmem != nullptr || perfect || (percent == 100 && pte_percent == 100))
+  if (vmem != nullptr || perfect)
     return;
 
-  // Sample by physical block, not by set, way, CPU or iteration order. All
-  // copies see the same selection, including aliases and strided accesses.
-  // Never discard a dirty block or cancel an in-flight transaction here.
+  // The default hash gives all copies with the same quota the same choice.
+  // When profiling disjoint streams, attribute each line to its filling
+  // requester. A shared LLC line occupies just one slot, even on aliases.
+  auto evict = [this](auto& line) {
+    if (directory)
+      directory->evict(line.address, directory_cpu, directory_level);
+    line.valid = false;
+  };
+  std::vector<std::vector<BLOCK*>> streams(by_cpu.size() + 1);
   for (auto& line : block) {
     if (!line.valid || line.dirty)
       continue;
+    const auto stream = std::min<std::size_t>(line.cpu, by_cpu.size());
+    const auto quota = stream < by_cpu.size() ? by_cpu[stream] : percent;
+    if (keep_recent && !line.page_table && quota != 0 && quota != 100) {
+      streams[stream].push_back(&line);
+      continue;
+    }
     const auto id = champsim::block_number{line.address}.to<uint64_t>();
     const auto bucket = ((id * 0x9e3779b97f4a7c15ULL) >> 32) * 100 >> 32;
-    if (bucket >= (line.page_table ? pte_percent : percent)) {
-      if (directory)
-        directory->evict(line.address, directory_cpu, directory_level);
-      line.valid = false;
-    }
+    if (bucket >= (line.page_table ? pte_percent : quota))
+      evict(line);
+  }
+  for (std::size_t i = 0; i < streams.size(); ++i) {
+    auto& lines = streams[i];
+    if (lines.empty())
+      continue;
+    const auto quota = i < by_cpu.size() ? by_cpu[i] : percent;
+    const auto cut = lines.begin() + static_cast<std::ptrdiff_t>((lines.size() * quota + 50) / 100);
+    std::nth_element(lines.begin(), cut, lines.end(), [](const auto* a, const auto* b) {
+      return std::tie(a->warmup_touch, a->address) > std::tie(b->warmup_touch, b->address);
+    });
+    std::for_each(cut, lines.end(), [&](auto* line) { evict(*line); });
   }
 }
 

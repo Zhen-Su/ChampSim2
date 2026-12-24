@@ -251,7 +251,7 @@ public:
   [[deprecated("This function should not be used to access the blocks directly.")]] [[nodiscard]] uint64_t get_way(uint64_t address, uint64_t set) const;
 
   long invalidate_entry(champsim::address inval_addr);
-  void retain_warmup_lines(unsigned percent, unsigned pte_percent);
+  void retain_warmup_lines(unsigned percent, unsigned pte_percent, const std::vector<unsigned>& by_cpu = {}, bool keep_recent = false);
   void retain_warmup_lines(unsigned percent) { retain_warmup_lines(percent, percent); }
   // Seed an initial working set before starting the first timed phase.
   void load_initial_lines(const std::string& path, const VirtualMemory& memory);

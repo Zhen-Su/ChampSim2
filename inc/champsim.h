@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <exception>
 #include <limits>
+#include <vector>
 
 #include "extent.h"
 #include "util/bit_enum.h"
@@ -50,6 +51,15 @@ struct simulation_knobs {
   // Approximate clean-line residency across the warmup-to-ROI boundary.
   unsigned warmup_retention_pct{100};
   unsigned warmup_pte_retention_pct{100};
+  std::vector<unsigned> warmup_data_by_cpu{};
+  bool warmup_keep_recent{false};
+  [[nodiscard]] bool partial_warmup() const
+  {
+    for (auto pct : warmup_data_by_cpu)
+      if (pct < 100)
+        return true;
+    return warmup_retention_pct < 100 || warmup_pte_retention_pct < 100;
+  }
 };
 
 #ifdef DEBUG_PRINT

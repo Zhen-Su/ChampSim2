@@ -36,6 +36,7 @@ struct cache_block {
   uint32_t cpu = 0;
   uint8_t asid[2] = {0xff, 0xff};
   bool page_table = false;
+  uint64_t warmup_touch = 0;
 };
 } // namespace champsim
 

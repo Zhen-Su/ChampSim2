@@ -71,15 +71,20 @@ class TraceIntegrityTests(unittest.TestCase):
 
     def test_retention_needs_a_valid_warmup_boundary(self):
         (self.folder / "t").write_bytes(v2(180))
-        for value, warmup in [("-1", "30"), ("101", "30"), ("50", "0")]:
-            with self.subTest(value=value, warmup=warmup):
-                result = self.simulate("t", "-w", warmup, "--no-repeat", "--set", "sim.warmup_retention_pct=" + value)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(b"warmup_retention_pct", result.stderr + result.stdout)
+        for key in ("sim.warmup_retention_pct", "sim.cpu0.warmup_retention_pct"):
+            for value, warmup in [("-1", "30"), ("101", "30"), ("50", "0")]:
+                with self.subTest(key=key, value=value, warmup=warmup):
+                    result = self.simulate("t", "-w", warmup, "--no-repeat", "--set", key + "=" + value)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(b"warmup_retention_pct", result.stderr + result.stdout)
         result = self.simulate("t", "-w", "30", "--no-repeat", "--set", "sim.warmup_retention_pct=50",
+                               "--set", "sim.cpu0.warmup_retention_pct=75", "--set", "sim.warmup_keep_recent=true",
                                "--toml", "partial.toml")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("warmup_retention_pct = 50", (self.folder / "partial.toml").read_text())
+        stats = (self.folder / "partial.toml").read_text()
+        self.assertIn("warmup_retention_pct = 50", stats)
+        self.assertIn("warmup_retention_pct = 75", stats)
+        self.assertIn("warmup_keep_recent = true", stats)
 
     def test_single_pass_keeps_warmup_and_measurement_disjoint(self):
         (self.folder / "t").write_bytes(v2(30))
