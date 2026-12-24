@@ -1,0 +1,5 @@
+cores,matching,observations,mae_pp,median_pp
+1,all,48,10.7756,7.8035
+1,local,48,10.1542,7.2414
+2,all,72,7.9385,5.8042
+2,local,72,7.9767,5.7998
