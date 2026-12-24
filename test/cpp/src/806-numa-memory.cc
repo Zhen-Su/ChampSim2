@@ -28,9 +28,9 @@ struct nodes {
   std::vector<std::shared_ptr<ramulator2_test::driver_state>> drivers;
   std::unique_ptr<champsim::memory_backend> backend;
 
-  void start(const champsim::runtime_config& cfg, bool warm = false)
+  void start(const champsim::runtime_config& cfg, bool warm = false, std::size_t cpu_count = 1)
   {
-    backend = champsim::make_numa_memory(cfg, feed, 1, [&](channel* input) {
+    backend = champsim::make_numa_memory(cfg, feed, cpu_count, [&](channel* input) {
       auto& state = drivers.emplace_back(std::make_shared<ramulator2_test::driver_state>());
       return champsim::make_ramulator2_memory_backend(std::make_unique<ramulator2_test::driver>(state, 64), {input});
     });
@@ -76,10 +76,74 @@ TEST_CASE_METHOD(nodes, "Remote transit cannot hold up a faster local arrival", 
   REQUIRE(stats.roi_numa);
   CHECK(stats.roi_numa->paths[0][1].extra_latency_ps == 5000);
   CHECK(stats.roi_numa->paths[0][0].extra_latency_ps == 0);
+  CHECK(stats.roi_numa->memory_cycles == 9);
+  CHECK(stats.roi_numa->paths[0][1].outstanding_read_cycles == 8);
+  CHECK(stats.roi_numa->paths[0][0].peak_outstanding_reads == 0);
   CHECK(stats.roi_ramulator2->completed_reads == 2);
   backend->finalize();
   for (const auto& d : drivers)
     CHECK(d->finalizations == 1);
+}
+
+TEST_CASE_METHOD(nodes, "Read concurrency follows each source through replies and phase boundaries", "[numa]")
+{
+  champsim::runtime_config cfg;
+  cfg.set("numa.memory_policy=fixed");
+  constexpr bool two_sources = champsim::defs::num_cpus >= 2;
+  constexpr auto remote_cpu = two_sources ? 1u : 0u;
+  cfg.set(two_sources ? "numa.cpu_to_node=0,1" : "numa.cpu_to_node=1");
+  start(cfg, false, two_sources ? 2 : 1);
+  CHECK(backend->statistics().sim_numa->memory_cycles == 0);
+  REQUIRE(feed.add_rq(packet(remote_cpu, page)));
+  REQUIRE(feed.add_rq(packet(remote_cpu, 2 * page)));
+  if (two_sources)
+    REQUIRE(feed.add_rq(packet(0, 3 * page)));
+  tick(2);
+  REQUIRE(drivers[0]->accepted.size() == (two_sources ? 3 : 2));
+  CHECK(backend->statistics().sim_numa->paths[1][0].outstanding_read_cycles == 4);
+  auto& op = backend->clocked_component();
+  op.end_phase(0);
+  op.begin_phase();
+  tick(2);
+  drivers[0]->complete_on_tick = {1};
+  if (two_sources)
+    drivers[0]->complete_on_tick.push_back(2);
+  tick();
+  op.end_phase(0);
+  drivers[0]->complete_on_tick = {0};
+  tick(2);
+  const auto stats = backend->statistics();
+  REQUIRE(stats.roi_numa);
+  CHECK(stats.roi_numa->memory_cycles == 3);
+  CHECK(stats.roi_numa->paths[0][0].outstanding_read_cycles == (two_sources ? 2 : 0));
+  const auto& remote = stats.roi_numa->paths[1][0];
+  CHECK(remote.reads == 0); // Both admissions preceded this phase.
+  CHECK(remote.peak_outstanding_reads == 2);
+  CHECK(remote.read_active_cycles == 3);
+  CHECK(remote.outstanding_read_cycles == 5);
+  CHECK(stats.sim_numa->memory_cycles == 5);
+  CHECK(stats.sim_numa->paths[1][0].read_active_cycles == 3);
+  CHECK(stats.sim_numa->paths[1][0].outstanding_read_cycles == 5);
+  CHECK(stats.sim_numa->paths[1][0].read_mlp(5) == 1.0);
+}
+
+TEST_CASE_METHOD(nodes, "Writes and response-suppressed prefetches do not occupy a returning read slot", "[numa]")
+{
+  champsim::runtime_config cfg;
+  start(cfg);
+  auto prefetch = packet(0, page, access_type::PREFETCH);
+  prefetch.response_requested = false;
+  REQUIRE(feed.add_pq(prefetch));
+  REQUIRE(feed.add_wq(packet(0, 2 * page, access_type::WRITE)));
+  tick(3);
+  const auto stats = *backend->statistics().sim_numa;
+  const auto& local = stats.paths[0][0];
+  CHECK(local.reads == 1);
+  CHECK(local.writes == 1);
+  CHECK(local.outstanding_read_cycles == 0);
+  CHECK(local.read_active_cycles == 0);
+  CHECK(local.peak_outstanding_reads == 0);
+  CHECK(local.read_mlp(local.read_active_cycles) == 0.0);
 }
 
 TEST_CASE_METHOD(nodes, "Controller transit is common to both homes and does not serialize requests", "[numa]")

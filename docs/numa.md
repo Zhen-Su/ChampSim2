@@ -74,10 +74,16 @@ PY
 |---|---|
 | `local_requests`、`remote_requests` | 从 LLC 进入路由器的本地和远端事务数，含取指、数据、页表、预取及回写 |
 | `queue_full_cycles` | 因节点缓冲已满而阻塞入口的内存时钟周期数，同一周期只计一次 |
+| `memory_cycles` | 当前统计区间的内存时钟周期数，含空闲周期 |
 | `node0.to_node2.reads`、`writes` | 由节点 0 发起、目标为节点 2 的读、写事务数 |
+| `outstanding_read_cycles`、`read_active_cycles` | 路径上每个内存周期末的在途读数之和，以及其中至少有一个在途读的周期数 |
+| `read_mlp`、`active_read_mlp` | 平均读并行度和读活跃期间的平均并行度。用 `outstanding_read_cycles` 分别除以 `memory_cycles` 和 `read_active_cycles`，分母为零时返回 0 |
+| `peak_outstanding_reads` | 该路径在内存周期末观测到的最大在途读数 |
 | `read_bytes`、`write_bytes` | 上述路径的缓存行传输字节数 |
 | `controller_latency_ps` | 该路径累计的控制器额外时间，单位 ps。计时区间内应等于读写事务总数乘以 `controller_latency_ns × 1000` |
 | `extra_latency_ps`、`serialization_ps`、`queue_delay_ps` | 该路径的额外时延、数据传输和链路排队时间总量，单位 ps。多个请求可以并行，不能将其总和直接当作 CPU 停顿时间 |
+
+读并行度按 LLC 合并后需要回复的读事务计算。从路由器接收算到控制器返回，包含链路等待、控制器路径和 DRAM 服务。同周期接收并返回的请求、无需回复的预取和回写均不占在途读周期。跨阶段的请求只计算落在本阶段的在途周期，`reads` 则只在接收时加一。多个核位于同一节点时按源节点合计。比较不同放置时，应结合读请求数和活跃周期，避免将缓存命中导致的平均并行度降低解释为并发能力不足。
 
 原生内存统计中的 `dram.channelN.name` 标明节点及通道。Ramulator 2 的适配器计数按节点求和，原始数据按 `nodeN` 分组。使用极慢链路或强依赖访存负载时，可适当加大 `sim.livelock_period`，避免极低 IPC 触发检查。显式配置的 `sim.deadlock_cycle` 仍优先于自动计算的保护窗口。
 

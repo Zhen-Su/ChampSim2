@@ -40,11 +40,16 @@ struct numa_path_stats {
   uint64_t read_bytes = 0, write_bytes = 0;
   uint64_t extra_latency_ps = 0, serialization_ps = 0, queue_delay_ps = 0;
   uint64_t controller_latency_ps = 0;
+  // Outstanding response-bearing reads at the end of each memory tick.
+  uint64_t outstanding_read_cycles = 0, read_active_cycles = 0, peak_outstanding_reads = 0;
+
+  double read_mlp(uint64_t cycles) const { return cycles == 0 ? 0.0 : static_cast<double>(outstanding_read_cycles) / static_cast<double>(cycles); }
 };
 
 struct numa_statistics {
   std::vector<std::vector<numa_path_stats>> paths;
   uint64_t queue_full_cycles = 0;
+  uint64_t memory_cycles = 0;
 };
 
 struct memory_statistics {

@@ -414,9 +414,11 @@ std::vector<std::string> champsim::toml_printer::format(const numa_statistics& s
 {
   std::vector<std::string> lines;
   const auto [local, remote] = champsim::stats::numa_request_counts(stats);
-  emit_table(
-      lines, path,
-      {{"local_requests", native_value(local)}, {"remote_requests", native_value(remote)}, {"queue_full_cycles", native_value(stats.queue_full_cycles)}});
+  emit_table(lines, path,
+             {{"local_requests", native_value(local)},
+              {"remote_requests", native_value(remote)},
+              {"queue_full_cycles", native_value(stats.queue_full_cycles)},
+              {"memory_cycles", native_value(stats.memory_cycles)}});
   for (std::size_t source = 0; source < stats.paths.size(); ++source) {
     const auto& row = stats.paths[source];
     for (std::size_t home = 0; home < row.size(); ++home) {
@@ -428,6 +430,11 @@ std::vector<std::string> champsim::toml_printer::format(const numa_statistics& s
                   {"write_bytes", native_value(counters.write_bytes)},
                   {"extra_latency_ps", native_value(counters.extra_latency_ps)},
                   {"controller_latency_ps", native_value(counters.controller_latency_ps)},
+                  {"outstanding_read_cycles", native_value(counters.outstanding_read_cycles)},
+                  {"read_active_cycles", native_value(counters.read_active_cycles)},
+                  {"peak_outstanding_reads", native_value(counters.peak_outstanding_reads)},
+                  {"read_mlp", native_value(counters.read_mlp(stats.memory_cycles))},
+                  {"active_read_mlp", native_value(counters.read_mlp(counters.read_active_cycles))},
                   {"serialization_ps", native_value(counters.serialization_ps)},
                   {"queue_delay_ps", native_value(counters.queue_delay_ps)}});
     }

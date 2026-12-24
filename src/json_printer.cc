@@ -129,7 +129,7 @@ void to_json(nlohmann::json& j, const ramulator2_statistics& stats)
 void to_json(nlohmann::json& j, const numa_statistics& stats)
 {
   const auto [local, remote] = champsim::stats::numa_request_counts(stats);
-  j = {{"local_requests", local}, {"remote_requests", remote}, {"queue_full_cycles", stats.queue_full_cycles}};
+  j = {{"local_requests", local}, {"remote_requests", remote}, {"queue_full_cycles", stats.queue_full_cycles}, {"memory_cycles", stats.memory_cycles}};
   for (std::size_t source = 0; source < stats.paths.size(); ++source) {
     const auto& row = stats.paths[source];
     auto& node = j[fmt::format("node{}", source)];
@@ -141,6 +141,11 @@ void to_json(nlohmann::json& j, const numa_statistics& stats)
                                               {"write_bytes", counters.write_bytes},
                                               {"extra_latency_ps", counters.extra_latency_ps},
                                               {"controller_latency_ps", counters.controller_latency_ps},
+                                              {"outstanding_read_cycles", counters.outstanding_read_cycles},
+                                              {"read_active_cycles", counters.read_active_cycles},
+                                              {"peak_outstanding_reads", counters.peak_outstanding_reads},
+                                              {"read_mlp", counters.read_mlp(stats.memory_cycles)},
+                                              {"active_read_mlp", counters.read_mlp(counters.read_active_cycles)},
                                               {"serialization_ps", counters.serialization_ps},
                                               {"queue_delay_ps", counters.queue_delay_ps}};
     }

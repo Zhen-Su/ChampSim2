@@ -19,6 +19,10 @@ TEST_CASE("NUMA printers distinguish request origins, memory homes and phase sna
   auto& roi = phase.roi_numa.emplace();
   roi.paths = {{{2, 1, 128, 64}, {3, 4, 192, 256, 70000, 3500, 800}}, {{5, 0, 320}, {}}};
   roi.queue_full_cycles = 6;
+  roi.memory_cycles = 8;
+  roi.paths.at(0).at(1).outstanding_read_cycles = 6;
+  roi.paths.at(0).at(1).read_active_cycles = 4;
+  roi.paths.at(0).at(1).peak_outstanding_reads = 2;
   roi.paths.at(0).at(1).controller_latency_ps = 245000;
   phase.sim_numa = roi;
   phase.sim_numa->paths[1][0].reads = 10;
@@ -31,6 +35,7 @@ TEST_CASE("NUMA printers distinguish request origins, memory homes and phase sna
   CHECK(numa["local_requests"].value_or(-1) == 3);
   CHECK(numa["remote_requests"].value_or(-1) == 12);
   CHECK(numa["queue_full_cycles"].value_or(-1) == 6);
+  CHECK(numa["memory_cycles"].value_or(-1) == 8);
   const auto remote = numa["node0"]["to_node1"];
   CHECK(remote["reads"].value_or(-1) == 3);
   CHECK(remote["writes"].value_or(-1) == 4);
@@ -38,6 +43,12 @@ TEST_CASE("NUMA printers distinguish request origins, memory homes and phase sna
   CHECK(remote["write_bytes"].value_or(-1) == 256);
   CHECK(remote["extra_latency_ps"].value_or(-1) == 70000);
   CHECK(remote["controller_latency_ps"].value_or(-1) == 245000);
+  CHECK(remote["outstanding_read_cycles"].value_or(-1) == 6);
+  CHECK(remote["read_active_cycles"].value_or(-1) == 4);
+  CHECK(remote["peak_outstanding_reads"].value_or(-1) == 2);
+  CHECK(remote["read_mlp"].value_or(-1.0) == 0.75);
+  CHECK(remote["active_read_mlp"].value_or(-1.0) == 1.5);
+  CHECK(numa["node1"]["to_node1"]["active_read_mlp"].value_or(-1.0) == 0.0);
   CHECK(remote["serialization_ps"].value_or(-1) == 3500);
   CHECK(remote["queue_delay_ps"].value_or(-1) == 800);
   CHECK(numa["node1"]["to_node1"]["reads"].value_or(-1) == 0);
@@ -51,6 +62,13 @@ TEST_CASE("NUMA printers distinguish request origins, memory homes and phase sna
   CHECK(region.at("numa").at("node1").at("to_node0").at("reads") == 5);
   CHECK(region.at("numa").at("remote_requests") == 12);
   CHECK(region.at("numa").at("node0").at("to_node1").at("controller_latency_ps") == 245000);
+  CHECK(region.at("numa").at("memory_cycles") == 8);
+  const auto& remote_json = region.at("numa").at("node0").at("to_node1");
+  CHECK(remote_json.at("outstanding_read_cycles") == 6);
+  CHECK(remote_json.at("read_active_cycles") == 4);
+  CHECK(remote_json.at("peak_outstanding_reads") == 2);
+  CHECK(remote_json.at("read_mlp") == 0.75);
+  CHECK(remote_json.at("active_read_mlp") == 1.5);
   CHECK(region.at("DRAM").at(1).at("name") == "node1.channel0");
   CHECK(parsed.at(0).at("sim").at("numa").at("remote_requests") == 17);
 
