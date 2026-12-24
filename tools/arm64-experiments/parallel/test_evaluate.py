@@ -118,7 +118,8 @@ class MeasurementTest(unittest.TestCase):
             f'meta.warmup_instructions = {warmup}', 'meta.command_line = ' + json.dumps(' '.join(args)),
             'config.numa = {enabled=true, cpu_to_node="0,1", memory_policy="fixed", fixed_node=0}',
             'config.coherence.enabled = true', 'config.vmem.pte_page_size = 4096',
-            'phase.simulation.roi.numa = {local_requests=10, remote_requests=20}',
+            'phase.simulation.roi.numa = {local_requests=10, remote_requests=20, memory_cycles=100, '
+            'node0={to_node0={outstanding_read_cycles=125}}, node1={to_node0={outstanding_read_cycles=75}}}',
             'phase.simulation.roi.coherence = {transfers=0, remote_transfers=0, ownership_changes=0, '
             'false_sharing_candidates=0, remote_bytes=0, combined_stores=0, interlocked_forwards=0, forward_wait_ps=0}',
         ]
@@ -164,6 +165,19 @@ class MeasurementTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             evaluate(args)
         self.assertEqual(read_csv(summary), [row])
+        self.assertEqual(float(row['read_mlp']), 2)
+        self.assertEqual(row['core_retention_pct'], '100,100')
+
+    def test_manual_quota_replaces_automatic_per_worker_estimates(self):
+        args = self.options('--set', 'sim.warmup_retention_pct=25')
+        estimates = {'sim.warmup_retention_pct': 65, 'sim.cpu0.warmup_retention_pct': 80,
+                     'sim.cpu1.warmup_retention_pct': 50}
+        with patch('evaluate.memory_state', return_value=('repeated', 1, estimates)), \
+                patch('evaluate.subprocess.run', side_effect=self.simulate) as run:
+            evaluate(args)
+        cmd = run.call_args.args[0]
+        self.assertFalse(any(str(arg).startswith('sim.cpu') for arg in cmd))
+        self.assertIn('sim.warmup_retention_pct=25', cmd)
 
     def test_unequal_lengths_are_valid_only_without_warmup(self):
         doc = json.loads(self.manifest.read_text())

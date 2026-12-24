@@ -186,6 +186,10 @@ def evaluate(args):
     for setting in args.overrides:
         key, _, value = setting.partition('=')
         check(key.strip() and value.strip(), 'expected --set KEY=VALUE')
+        if key.strip() == 'sim.warmup_retention_pct':
+            # A single explicit quota replaces all automatically inferred ones.
+            for i in range(cores):
+                estimates.pop(f'sim.cpu{i}.warmup_retention_pct', None)
         check(key.strip() not in ('numa.cpu_to_node', 'numa.memory_policy', 'numa.fixed_node'),
               'cannot override native NUMA placement')
     out.mkdir(parents=True, exist_ok=False)
@@ -251,10 +255,22 @@ def evaluate(args):
                 'combined_stores', 'interlocked_forwards', 'forward_wait_ps'):
         row[key] = roi['coherence'][key] if cores > 1 else None
     cfg = doc['config']
+    sim = cfg.get('sim', {})
+    default_pct = sim.get('warmup_retention_pct', 100)
+    quotas = [sim.get(f'cpu{i}', {}).get('warmup_retention_pct', default_pct) for i in range(cores)]
+    numa = roi['numa']
+    # All source paths share the same memory clock. Only sum their time
+    # integrals, never their individual peaks or conditional averages.
+    ticks = numa.get('memory_cycles', 0)
+    occupied = sum(path['outstanding_read_cycles'] for key, node in numa.items() if key.startswith('node')
+                   for dest, path in node.items() if dest.startswith('to_node')) if ticks else 0
     row.update(warmup_passes=passes, memory_state=state,
                shared_page_tables=cfg['vmem'].get('shared_page_tables', False),
-               retention_pct=cfg.get('sim', {}).get('warmup_retention_pct', 100) if passes else '',
-               pte_retention_pct=cfg.get('sim', {}).get('warmup_pte_retention_pct', 100) if passes else '',
+               retention_pct=default_pct if passes else '',
+               core_retention_pct=','.join(map(str, quotas)) if passes else '',
+               pte_retention_pct=sim.get('warmup_pte_retention_pct', default_pct) if passes else '',
+               read_mlp=round(occupied / ticks, 6) if ticks else '',
+               keep_recent=sim.get('warmup_keep_recent', False) if passes else '',
                probe_sha256=sha256(args.memory_probes) if estimates else '',
                first_cycle_error_pct=error(max(cycles), row['native_first_cycles']),
                later_cycle_error_pct=error(max(cycles), row['native_later_cycles']))

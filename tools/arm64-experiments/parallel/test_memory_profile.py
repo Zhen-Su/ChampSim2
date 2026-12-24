@@ -5,7 +5,7 @@ import tomllib
 import unittest
 
 from evaluate import ROOT, memory_state, parse_args
-from memory_profile import build, repeat_settings
+from memory_profile import LEGACY_FIELDS, build, repeat_settings, summarize
 
 
 class MemoryProfileTests(unittest.TestCase):
@@ -21,7 +21,9 @@ class MemoryProfileTests(unittest.TestCase):
         self.assertEqual((state, passes), ('repeated', 1))
         self.assertTrue(profile['vmem']['shared_page_tables'])
         self.assertEqual(profile['ooo_cpu']['cpu0']['register_file_size'], 176)
-        self.assertEqual(overrides['sim.warmup_retention_pct'], 95)
+        self.assertEqual(overrides['sim.warmup_retention_pct'], 91)
+        self.assertEqual(overrides['sim.cpu0.warmup_retention_pct'], 89)
+        self.assertEqual(overrides['sim.cpu1.warmup_retention_pct'], 99)
         self.assertEqual(overrides['sim.warmup_pte_retention_pct'], 100)
         self.assertNotIn('cache.llc.hit_return_latency', overrides)
         self.assertEqual(self.state('--memory-state', 'first')[0], ('first', 0, {}))
@@ -44,10 +46,52 @@ class MemoryProfileTests(unittest.TestCase):
 
     def test_resident_and_streaming_chains(self):
         steady = repeat_settings('chase', [0], 3, 65536, 65536)
-        self.assertEqual(steady['sim.warmup_retention_pct'], 14)
+        self.assertEqual(steady['sim.warmup_retention_pct'], 20)
         self.assertNotIn('cache.llc.hit_return_latency', steady)
         hot = repeat_settings('chase', [0, 1], 0, 2048, 32768)
         self.assertEqual(hot['cache.llc.hit_return_latency'], 14)
+
+    def test_central_miss_rounds_preserve_thread_pairing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'pair.csv'
+            output = Path(tmp) / 'out.csv'
+            def write(p, length, rounds):
+                with p.open('w', newline='') as f:
+                    w = csv.writer(f)
+                    w.writerow('sample workload worker cpu cpu_node memory_cpu memory_node kib steps checksum cycles ll_read_misses'.split())
+                    for i, pair in reversed(list(enumerate(rounds))):
+                        for cpu in (1, 0):
+                            w.writerow([i, 'lookup', cpu, 4 + cpu, cpu, 4, 0, 65536, length, cpu, 1000, pair[cpu]])
+            # Total misses 30, 40, 50. The middle sample is (0, 40).
+            write(path, 95, [(100, 100), (30, 0), (0, 40), (49, 1)])
+            self.assertEqual(summarize(path)['worker_reductions_pct'], '100.0 60.0')
+            far = Path(tmp) / 'far.csv'
+            write(far, 180, [(100, 100), (99, 99), (99, 99)])
+            other = Path(tmp) / 'other.csv'
+            write(other, 105, [(100, 100), (40, 0), (0, 40)])
+            build([path, other], output)
+            settings = repeat_settings('lookup', [0, 1], 0, 65536, 100, output)
+            self.assertEqual(settings['sim.cpu0.warmup_retention_pct'], 90)
+            self.assertEqual(settings['sim.cpu1.warmup_retention_pct'], 70)
+            self.assertEqual(settings['sim.warmup_retention_pct'], 80)
+            paired = Path(tmp) / 'paired.csv'
+            build([path, far, other], paired)
+            pooled = repeat_settings('lookup', [0, 1], 0, 65536, 100, paired)
+            self.assertEqual(pooled['sim.cpu0.warmup_retention_pct'], 80)
+            self.assertEqual(pooled['sim.cpu1.warmup_retention_pct'], 60)
+            single = repeat_settings('lookup', [0], 1, 65536, 8192)
+            self.assertEqual(single['sim.warmup_retention_pct'], 87)
+            with output.open() as f:
+                records = list(csv.DictReader(f))
+            with output.open('w', newline='') as f:
+                writer = csv.DictWriter(f, fieldnames=LEGACY_FIELDS, extrasaction='ignore')
+                writer.writeheader()
+                writer.writerows(records)
+            legacy = repeat_settings('lookup', [0, 1], 0, 65536, 100, output)
+            self.assertNotIn('sim.cpu0.warmup_retention_pct', legacy)
+            write(path, 95, [(100, 0), (50, 2), (20, 4)])
+            with self.assertRaisesRegex(ValueError, 'worker'):
+                summarize(path)
 
     def test_build_from_separate_measurement(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -60,6 +104,14 @@ class MemoryProfileTests(unittest.TestCase):
             build([path], output)
             params = repeat_settings('chase', [0], 0, 65536, 100, output)
             self.assertEqual(params['sim.warmup_retention_pct'], 50)
+            latency = Path(tmp) / 'latency.csv'
+            latency.write_text('cpu_node,memory_node,latency_ns\n0,0,100\n')
+            calibrated = Path(tmp) / 'calibrated.csv'
+            build([path], calibrated, latency)
+            self.assertEqual(repeat_settings('chase', [0], 0, 65536, 100, calibrated)['sim.warmup_retention_pct'], 53)
+            latency.write_text('cpu_node,memory_node,latency_ns\n0,0,nan\n')
+            with self.assertRaises(ValueError):
+                build([path], Path(tmp) / 'bad.csv', latency)
             with self.assertRaises(FileExistsError):
                 build([path], output)
             with self.assertRaises(ValueError):
