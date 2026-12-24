@@ -195,6 +195,11 @@ TEST_CASE("Fixed PTW rejects invalid configuration before running", "[fixed-ptw]
   }
 }
 
+TEST_CASE("Detailed PTW rejects a zero walk capacity before running", "[ptw]")
+{
+  REQUIRE_THROWS_AS((fixed_ptw_fixture{"ptw.cpu0_ptw.model=detailed", "ptw.cpu0_ptw.mshr_size=0"}), std::runtime_error);
+}
+
 TEST_CASE("Detailed PTW does not silently consume the inactive fixed-latency setting", "[fixed-ptw]")
 {
   fixed_ptw_fixture f{"ptw.cpu0_ptw.model=detailed", "ptw.cpu0_ptw.fixed_latency=200"};

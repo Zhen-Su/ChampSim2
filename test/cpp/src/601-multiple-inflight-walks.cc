@@ -7,6 +7,81 @@
 #include "ptw.h"
 #include "vmem.h"
 
+TEST_CASE("A detailed PTW holds a slot through every walk step and the final latency", "[ptw]")
+{
+  const bool reply = GENERATE(false, true);
+  VirtualMemory vm{champsim::data::bytes{4096}, 2, champsim::chrono::nanoseconds{0}, champsim::data::bytes{1 << 24}};
+  champsim::channel a, b, lower;
+  PageTableWalker walker{champsim::ptw_builder{}.upper_levels({&a, &b}).lower_level(&lower).virtual_memory(&vm).mshr_size(1).latency(2)};
+  walker.warmup = false;
+  champsim::channel::request_type req;
+  req.cpu = 0;
+  req.response_requested = reply;
+  req.address = req.v_address = champsim::address{0x1000};
+  REQUIRE(a.add_rq(req));
+  req.response_requested = true;
+  req.address = req.v_address = champsim::address{0x3000};
+  REQUIRE(b.add_rq(req));
+
+  walker._operate();
+  REQUIRE(a.RQ.empty());
+  REQUIRE(b.RQ.size() == 1);
+  for (int step = 0; step < 2; ++step) {
+    CAPTURE(step);
+    REQUIRE(lower.RQ.size() == 1);
+    const auto issued = lower.RQ.front();
+    lower.RQ.pop_front();
+    walker._operate(); // in flight
+    CHECK(lower.RQ.empty());
+    lower.returned.emplace_back(issued);
+    walker._operate(); // waiting for the next step or final delivery
+    walker._operate();
+    CHECK(lower.RQ.empty());
+    CHECK(a.returned.empty());
+    CHECK(b.RQ.size() == 1);
+    walker._operate();
+    REQUIRE(lower.RQ.size() == 1);
+    CHECK(b.RQ.size() == (step == 0 ? 1u : 0u));
+  }
+  CHECK(a.returned.size() == (reply ? 1u : 0u));
+  CHECK(lower.RQ.front().v_address == req.address);
+}
+
+TEST_CASE("A detailed PTW retries blocked steps without leaking or double-counting slots", "[ptw]")
+{
+  VirtualMemory vm{champsim::data::bytes{4096}, 2, champsim::chrono::nanoseconds{0}, champsim::data::bytes{1 << 24}};
+  champsim::channel upper, lower{1, 1, 1, champsim::data::bits{6}, false};
+  PageTableWalker walker{champsim::ptw_builder{}.upper_levels({&upper}).lower_level(&lower).virtual_memory(&vm).mshr_size(1)};
+  champsim::channel::request_type req;
+  req.cpu = 0;
+  req.address = req.v_address = champsim::address{0x1000};
+  REQUIRE(upper.add_rq(req));
+  req.address = req.v_address = champsim::address{0x3000};
+  REQUIRE(upper.add_rq(req));
+  REQUIRE(lower.add_rq(req)); // block the initial admission
+  walker._operate();
+  REQUIRE(upper.RQ.size() == 2);
+  lower.RQ.clear();
+  walker._operate();
+  REQUIRE(upper.RQ.size() == 1);
+  REQUIRE(lower.RQ.size() == 1);
+  lower.returned.emplace_back(lower.RQ.front());
+  lower.RQ.clear();
+  REQUIRE(lower.add_rq(req)); // block the continuation
+  walker._operate();
+  CHECK(lower.sim_stats.RQ_FULL == 2);
+  lower.RQ.clear();
+  for (int cycle = 0; cycle < 8 && upper.returned.size() < 2; ++cycle) {
+    walker._operate();
+    for (const auto& packet : lower.RQ)
+      lower.returned.emplace_back(packet);
+    lower.RQ.clear();
+  }
+  REQUIRE(upper.returned.size() == 2);
+  CHECK(upper.returned.front().address == champsim::address{0x1000});
+  CHECK(upper.returned.back().address == req.address);
+}
+
 SCENARIO("A page table walker can handle multiple concurrent walks")
 {
   GIVEN("A 5-level virtual memory")

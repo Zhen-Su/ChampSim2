@@ -45,6 +45,10 @@ PageTableWalker::PageTableWalker(champsim::ptw_builder b)
     return;
   }
 
+  if (MSHR_SIZE == 0 && (!upper_levels.empty() || b.m_mshr_size.has_value())) {
+    throw std::runtime_error{NAME + ": detailed PTW requires positive mshr_size"};
+  }
+
   std::vector<decltype(b.m_pscl)::value_type> local_pscl_dims{};
   std::remove_copy_if(std::begin(b.m_pscl), std::end(b.m_pscl), std::back_inserter(local_pscl_dims), [](auto x) { return std::get<0>(x) == 0; });
   std::sort(std::begin(local_pscl_dims), std::end(local_pscl_dims), std::greater{});
@@ -188,9 +192,15 @@ long PageTableWalker::operate()
   fill_bw.consume(std::distance(mshr_begin, mshr_end));
   finished.erase(mshr_begin, mshr_end);
 
+  // A slot belongs to a walk until its final response is delivered. A
+  // continuation keeps its existing slot, even while waiting on the cache.
+  const auto pending = MSHR.size() + finished.size() + completed.size();
   champsim::bandwidth tag_bw{MAX_READ};
   for (auto* ul : upper_levels) {
-    auto [rq_begin, rq_end] = champsim::get_span_p(std::cbegin(ul->RQ), std::cend(ul->RQ), tag_bw, [&next_steps, ul, this](const auto& pkt) {
+    auto [rq_begin, rq_end] = champsim::get_span_p(std::cbegin(ul->RQ), std::cend(ul->RQ), tag_bw, [&next_steps, pending, ul, this](const auto& pkt) {
+      if (pending + next_steps.size() >= MSHR_SIZE) {
+        return false;
+      }
       auto result = this->handle_read(pkt, ul);
       if (result.has_value()) {
         next_steps.emplace_back(*result);
