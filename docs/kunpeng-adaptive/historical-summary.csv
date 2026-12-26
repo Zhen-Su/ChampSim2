@@ -1,0 +1,6 @@
+group,n,pressure_median,adaptive_median,pressure_mean,adaptive_mean,better,worse,equal
+original14,14,12.398,8.538,15.119,11.833,14,0,0
+other8,8,14.497,17.399,19.158,21.739,0,8,0
+sealed_reserve,22,12.758,9.725,16.588,15.435,14,8,0
+fixed,11,8.55,9.857,12.245,15.649,0,11,0
+all_legacy,121,12.612,10.009,15.422,15.381,60,61,0

@@ -12,7 +12,7 @@ ChampSim2 用程序执行时记录的指令流（trace）模拟处理器微架�
 | 已经有 `.champsim2.zst` | [直接回放 v2 trace](#replay) |
 | 采集自己的 ARM64 程序 | [QEMU 采集与转换](#capture) |
 | 对比鲲鹏真机和模拟器 | [硬件校准与独立负载验证](#kunpeng) |
-| 查看校准误差和测量明细 | [缓存竞争、时延波动与五组回归](docs/kunpeng-pressure/README.md) · [缓存驻留与跨节点查询](docs/kunpeng-residency/README.md) · [大工作集随机访存](docs/kunpeng-memory/README.md) · [此前五组退步分析](docs/kunpeng-fidelity/README.md) · [伪共享与 NUMA 初次校准](docs/kunpeng-accuracy/README.md) · [P0 基线](docs/kunpeng-p0/README.md) |
+| 查看校准误差和测量明细 | [共享 LLC 与分批驻留](docs/kunpeng-adaptive/README.md) · [缓存竞争、时延波动与五组回归](docs/kunpeng-pressure/README.md) · [缓存驻留与跨节点查询](docs/kunpeng-residency/README.md) · [大工作集随机访存](docs/kunpeng-memory/README.md) · [此前五组退步分析](docs/kunpeng-fidelity/README.md) · [伪共享与 NUMA 初次校准](docs/kunpeng-accuracy/README.md) · [P0 基线](docs/kunpeng-p0/README.md) |
 | 比较本地、同插槽和跨插槽访存 | [NUMA 页放置、节点带宽与鲲鹏测量](docs/numa.md) |
 | 研究多核共享写、核间传输和伪共享 | [缓存一致性时序与鲲鹏测量](docs/coherence.md) |
 | 修改 CPU、缓存或预测器 | [架构图和代码入口](#architecture) · [选择配置方式](#configuration) |
@@ -150,6 +150,7 @@ python3 tracer/qemu/scripts/convert_run.py "$capture" \
 
 - 使用鲲鹏配置前，确认采用 4 KiB 页，且有效的客体 RAM 物理地址都低于配置中的 2 GiB 分界。其他地址布局请先调整 [物理地址分区](docs/arm64-trace-sharing.md#optional-address-partition)。
 - [硬件校准工具](tools/arm64-calibration/README.md) 用 32 组微基准估计执行延迟和吞吐率。[独立负载验证](docs/kunpeng.md) 用同一份可执行文件对比真机和模拟器，并分开报告冷启动与预热结果。
+- [共享 LLC 与分批驻留验证](docs/kunpeng-adaptive/README.md) 使用[带末级计数的程序和 `--observe-llc`](tools/arm64-experiments/parallel/README.md#按真机批次估算-llc-驻留)。本机未能读取 resctrl 占用字节数，使用同次运行的末级读未命中估计工作集驻留。冻结参数后的四批 44 项对照中，绝对周期误差中位数从 14.34% 降到 8.89%。没有这类计数的旧输入保持原有默认行为。
 - [鲲鹏缓存竞争与跨节点时延报告](docs/kunpeng-pressure/README.md) 覆盖 23 组固定样本及十批复测。固定 11 组 64 MiB 负载的绝对周期误差中位数从 9.86% 降到 8.55%，冻结参数后的两批独立验证从 9.67% 升到 12.76%。跨批次效果受驻留状态影响。
 - 鲲鹏配置使用 2,900 MHz 和 56 MiB 共享缓存，假设计时前已经触页。[并行评估脚本](tools/arm64-experiments/parallel/README.md#区分首次与重复访问)对匹配的标准 64 MiB 重复读启用[组内驻留](docs/cache-residency.md)和[路径时延波动](docs/numa.md#跨节点时延波动)。持续驱逐默认关闭。测量首轮加 `--memory-state first`，复现旧模型加 `--memory-model baseline`，观察指定轮次的驻留状态可用 `--memory-round 2`。
 - [P0 基线与 CSV](docs/kunpeng-p0/README.md) 包含[预取与缓存缺失分析](tools/arm64-experiments/CACHE.md)、[多核配置与批量回放](tools/autochamp/README.md#kunpeng-multicore)、[单核与双核真机对照](tools/arm64-experiments/parallel/README.md)和[带宽测量](tools/bandwidth/README.md)。

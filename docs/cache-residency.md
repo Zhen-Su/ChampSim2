@@ -87,3 +87,9 @@ PY
 - 预热筛选只检查切换时已经驻留的行，包括普通缓存中的指令行。未完成的请求可能在 ROI 内填入。脏行、TLB 和完美缓存跳过筛选。因此 0% 保留率也不能复现完整冷启动。单核预置的 `cache.cpu0_l2c.prime_lines` 在初始化时以脏行填入，仍为脏行时同样受到保护。
 
 用真实 trace 校准时，先对齐准备过程、计时窗口、物理地址布局和 CPU 绑核，再分别检查缓存未命中、[NUMA 请求分布](numa.md)及周期数。固定一组种子便于回归，多组种子可用于估计采样波动。不要把示例中的驱逐间隔直接当作目标硬件的竞争强度。
+
+## 检查模拟器的实际驻留情况
+
+查看 TOML 的 `phase.simulation.roi.cache.llc.occupancy` 或 JSON 中对应阶段的 `roi.LLC.occupancy`。用 `start_valid_lines` 或 `end_valid_lines` 除以 `capacity_lines`，可得到模拟 LLC 在计时开始或结束时的占用率。起点在预热筛选之后，终点以最后一个核完成该阶段时的状态为准。两个快照无法给出期间的平均或峰值占用率。
+
+`start_dirty_lines`、`end_dirty_lines` 统计有效脏行，`start_pte_lines`、`end_pte_lines` 统计有效页表行。两者可能重叠，均已包含在有效行总数内。真机共享缓存域和本批工作集的估计方法见[鲲鹏观测报告](kunpeng-adaptive/README.md)。
