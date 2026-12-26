@@ -231,8 +231,12 @@ std::vector<phase_stats> main(environment& env, std::vector<phase_info>& phases,
   bool warmed = false;
   for (auto phase : phases) {
     if (warmed && !phase.is_warmup && knobs.partial_warmup()) {
-      for (CACHE& cache : env.cache_view())
-        cache.retain_warmup_lines(knobs.warmup_retention_pct, knobs.warmup_pte_retention_pct, knobs.warmup_data_by_cpu, knobs.warmup_keep_recent);
+      if (knobs.warmup_set_lru) {
+        CACHE::retain_warmup_by_set(env.cache_view(), knobs);
+      } else {
+        for (CACHE& cache : env.cache_view())
+          cache.retain_warmup_lines(knobs.warmup_retention_pct, knobs.warmup_pte_retention_pct, knobs.warmup_data_by_cpu, knobs.warmup_keep_recent);
+      }
     }
     warmed = phase.is_warmup && phase.length > 0;
     // call event listeners

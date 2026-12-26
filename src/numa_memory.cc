@@ -126,8 +126,11 @@ class numa_memory final : public memory_backend, public operable
     auto& link = write ? next_free[source][home] : next_free[home][source];
     const auto start = std::max(current_time, link);
     link = start + service;
-    const chrono::picoseconds extra{chrono::nanoseconds{topology.extra_latency_ns[source][home]}};
-    path.extra_latency_ps += static_cast<uint64_t>(extra.count());
+    const chrono::picoseconds extra{chrono::nanoseconds{topology.path_latency_ns(source, home, counters.memory_cycles)}};
+    const auto latency_ps = static_cast<uint64_t>(extra.count());
+    path.extra_latency_ps += latency_ps;
+    path.min_extra_latency_ps = path.reads + path.writes == 1 ? latency_ps : std::min(path.min_extra_latency_ps, latency_ps);
+    path.max_extra_latency_ps = std::max(path.max_extra_latency_ps, latency_ps);
     path.serialization_ps += static_cast<uint64_t>(service.count());
     path.queue_delay_ps += static_cast<uint64_t>((start - current_time).count());
     return link + extra + controller;
@@ -232,8 +235,12 @@ public:
   chrono::picoseconds max_transport_delay() const override
   {
     uint64_t worst_ns = 0;
-    for (const auto& row : topology.extra_latency_ns)
-      worst_ns = std::max(worst_ns, *std::max_element(row.begin(), row.end()));
+    for (std::size_t source = 0; source < topology.nodes; ++source) {
+      for (std::size_t home = 0; home < topology.nodes; ++home) {
+        const auto amplitude = topology.latency_jitter_ns.empty() ? 0 : topology.latency_jitter_ns[source][home];
+        worst_ns = std::max(worst_ns, topology.extra_latency_ns[source][home] + amplitude);
+      }
+    }
     return chrono::nanoseconds{worst_ns + topology.controller_latency_ns} + service + clock_period;
   }
 

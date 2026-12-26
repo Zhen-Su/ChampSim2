@@ -21,6 +21,8 @@ TEST_CASE("NUMA maps CPUs independently of the number of memory nodes", "[numa][
   CHECK((defaults.cpu_to_node == std::vector<std::size_t>{0, 1, 0}));
   CHECK(defaults.extra_latency_ns[0][1] == 35);
   CHECK(defaults.extra_latency_ns[1][1] == 0);
+  CHECK(defaults.path_latency_ns(0, 1, 0) == 35);
+  CHECK(defaults.path_latency_ns(0, 1, 100000) == 35);
   CHECK(defaults.bandwidth_mbps == 0);
   CHECK(defaults.queue_size == 64);
 
@@ -39,6 +41,31 @@ TEST_CASE("NUMA maps CPUs independently of the number of memory nodes", "[numa][
   CHECK(custom.bandwidth_mbps == 15000);
   CHECK(custom.queue_size == 8);
   CHECK(cfg.unconsulted_keys().empty());
+}
+
+TEST_CASE("NUMA samples bounded path-specific latency at deterministic memory-clock boundaries", "[numa][numa-topology]")
+{
+  champsim::runtime_config cfg;
+  cfg.set("numa.remote_latency_ns=10");
+  cfg.set("numa.latency_jitter_ns=0,5;5,0");
+  cfg.set("numa.jitter_window_cycles=4");
+  cfg.set("numa.jitter_seed=0");
+  const champsim::numa_topology first{cfg, 1, page}, repeat{cfg, 1, page};
+  cfg.set("numa.jitter_seed=1");
+  const champsim::numa_topology alternate{cfg, 1, page};
+  CHECK(cfg.unconsulted_keys().empty());
+  CHECK(first.path_latency_ns(0, 1, 0) == 8);
+  CHECK(first.path_latency_ns(0, 1, 3) == 8);
+  CHECK(first.path_latency_ns(0, 1, 4) == 5);
+  CHECK(first.path_latency_ns(1, 0, 4) == 13);
+  CHECK(alternate.path_latency_ns(0, 1, 0) == 6);
+  for (uint64_t cycle = 0; cycle < 128; ++cycle) {
+    const auto latency = first.path_latency_ns(0, 1, cycle);
+    CHECK(latency >= 5);
+    CHECK(latency <= 15);
+    CHECK(first.path_latency_ns(0, 0, cycle) == 0);
+    CHECK(repeat.path_latency_ns(0, 1, cycle) == latency);
+  }
 }
 
 TEST_CASE("NUMA keeps page ownership across cores and spills to a free node on exhaustion", "[numa][numa-topology]")
@@ -109,7 +136,9 @@ TEST_CASE("NUMA validates dimensions, units and matrix entries before replay", "
       GENERATE("nodes=0", "nodes=65", "cpu_to_node=0", "cpu_to_node=1,2", "cpu_to_node=0,1,", "cpu_to_node=0,1x", "remote_latency_ns=-1",
                "remote_latency_ns=1000001", "extra_latency_ns=0,1;1", "extra_latency_ns=0,1;1,0;", "extra_latency_ns=1,0;0,0", "extra_latency_ns=0,-1;1,0",
                "extra_latency_ns=0, ;1,0", "extra_latency_ns=0,18446744073709551616;1,0", "extra_latency_ns=0,1000001;1,0", "fixed_node=2", "queue_size=0",
-               "queue_size=1048577", "bandwidth_mbps=-1", "bandwidth_mbps=4294967296", "memory_policy=invalid");
+               "queue_size=1048577", "bandwidth_mbps=-1", "bandwidth_mbps=4294967296", "memory_policy=invalid",
+               "jitter_window_cycles=0", "jitter_window_cycles=-1", "jitter_seed=-1", "latency_jitter_ns=0,5;0", "latency_jitter_ns=0,-1;0,0",
+               "latency_jitter_ns=0,1;0,0", "latency_jitter_ns=1,0;0,0");
   CAPTURE(invalid);
   champsim::runtime_config cfg;
   cfg.set(std::string{"numa."} + invalid);

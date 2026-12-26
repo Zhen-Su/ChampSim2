@@ -86,6 +86,25 @@ class TraceIntegrityTests(unittest.TestCase):
         self.assertIn("warmup_retention_pct = 75", stats)
         self.assertIn("warmup_keep_recent = true", stats)
 
+    def test_set_competition_policy_and_legacy_recent(self):
+        (self.folder / "t").write_bytes(v2(180))
+        common = ("-w", "30", "--no-repeat", "--set", "sim.warmup_retention_pct=50")
+        for args in [("--set", "sim.warmup_policy=unknown"), ("--set", "sim.warmup_seed=-1"),
+                     ("--set", "sim.warmup_policy=set_lru", "--set", "sim.warmup_keep_recent=true")]:
+            with self.subTest(args=args):
+                result = self.simulate("t", *common, *args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"sim.warmup_", result.stderr + result.stdout)
+        for policy in ("hash", "recent", "set_lru"):
+            with self.subTest(policy=policy):
+                result = self.simulate("t", *common, "--set", "sim.warmup_policy=" + policy,
+                                       "--set", "sim.warmup_seed=17", "--toml", policy + ".toml")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                stats = (self.folder / (policy + ".toml")).read_text()
+                self.assertIn(f'warmup_policy = "{policy}"', stats)
+                self.assertIn("warmup_seed = 17", stats)
+                self.assertIn("warmup_keep_recent = " + str(policy == "recent").lower(), stats)
+
     def test_single_pass_keeps_warmup_and_measurement_disjoint(self):
         (self.folder / "t").write_bytes(v2(30))
         result = self.simulate("t", "-w", "7", "-i", "23", "--no-repeat", "--toml", "stats.toml")

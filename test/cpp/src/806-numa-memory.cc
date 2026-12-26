@@ -75,6 +75,8 @@ TEST_CASE_METHOD(nodes, "Remote transit cannot hold up a faster local arrival", 
   const auto stats = backend->statistics();
   REQUIRE(stats.roi_numa);
   CHECK(stats.roi_numa->paths[0][1].extra_latency_ps == 5000);
+  CHECK(stats.roi_numa->paths[0][1].min_extra_latency_ps == 5000);
+  CHECK(stats.roi_numa->paths[0][1].max_extra_latency_ps == 5000);
   CHECK(stats.roi_numa->paths[0][0].extra_latency_ps == 0);
   CHECK(stats.roi_numa->memory_cycles == 9);
   CHECK(stats.roi_numa->paths[0][1].outstanding_read_cycles == 8);
@@ -178,6 +180,58 @@ TEST_CASE_METHOD(nodes, "Controller transit is common to both homes and does not
   CHECK(stats.paths[0][1].controller_latency_ps == (warm ? 0 : 10000));
   CHECK(stats.paths[0][0].extra_latency_ps == 0);
   CHECK(stats.paths[0][1].extra_latency_ps == (warm ? 0 : 5000));
+}
+
+TEST_CASE_METHOD(nodes, "Variable remote delay preserves write ordering and samples only successful admissions", "[numa]")
+{
+  champsim::runtime_config cfg;
+  cfg.set("numa.memory_policy=fixed");
+  cfg.set("numa.fixed_node=1");
+  cfg.set("numa.extra_latency_ns=0,5;5,0");
+  cfg.set("numa.latency_jitter_ns=0,5;0,0");
+  cfg.set("numa.jitter_window_cycles=4");
+  start(cfg, true);
+  CHECK(backend->max_transport_delay() == champsim::chrono::picoseconds{10625});
+  REQUIRE(feed.add_rq(packet(0, page)));
+  tick(5);
+  REQUIRE(feed.returned.size() == 1);
+  const auto warm = backend->statistics().sim_numa->paths[0][1];
+  CHECK(warm.extra_latency_ps == 0);
+  CHECK(warm.max_extra_latency_ps == 0);
+  auto& op = backend->clocked_component();
+  op.end_phase(0);
+  op.warmup = false;
+  op.begin_phase();
+
+  // The first window costs 3 ns. The second costs zero, allowing an
+  // independent read past the write but never a read of the written line.
+  REQUIRE(feed.add_wq(packet(0, page, access_type::WRITE)));
+  tick(4);
+  REQUIRE(drivers[1]->attempts.empty());
+  REQUIRE(feed.add_rq(packet(0, 2 * page)));
+  REQUIRE(feed.add_rq(packet(0, page)));
+  tick();
+  REQUIRE(drivers[1]->accepted.size() == 1);
+  CHECK(std::get<1>(drivers[1]->accepted.at(0)) == page);
+  drivers[1]->decisions = {false, true};
+  tick(2); // Controller backpressure on the first write attempt.
+  REQUIRE(drivers[1]->accepted.size() == 2);
+  CHECK(std::get<0>(drivers[1]->accepted.at(1)));
+  CHECK(feed.RQ.size() == 1);
+  tick();
+  REQUIRE(drivers[1]->accepted.size() == 3);
+  CHECK_FALSE(std::get<0>(drivers[1]->accepted.at(2)));
+  CHECK(std::get<1>(drivers[1]->accepted.at(2)) == 0);
+  CHECK(feed.RQ.empty());
+  REQUIRE(feed.add_rq(packet(0, 3 * page)));
+  tick(); // Tick 8 starts the third window, now costing 1 ns.
+  op.end_phase(0);
+  const auto path = backend->statistics().roi_numa->paths[0][1];
+  CHECK(path.reads == 3);
+  CHECK(path.writes == 1);
+  CHECK(path.extra_latency_ps == 4000);
+  CHECK(path.min_extra_latency_ps == 0);
+  CHECK(path.max_extra_latency_ps == 3000);
 }
 
 TEST_CASE_METHOD(nodes, "Invalid controller transit times are rejected", "[numa]")

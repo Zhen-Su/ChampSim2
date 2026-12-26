@@ -13,5 +13,7 @@ cache_stats operator-(cache_stats lhs, cache_stats rhs)
   result.misses = lhs.misses - rhs.misses;
 
   result.total_miss_latency_cycles = lhs.total_miss_latency_cycles - rhs.total_miss_latency_cycles;
+  result.background_attempts = lhs.background_attempts - rhs.background_attempts;
+  result.background_evictions = lhs.background_evictions - rhs.background_evictions;
   return result;
 }

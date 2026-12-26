@@ -13,6 +13,15 @@ namespace
 {
 constexpr uint64_t max_latency_ns = 1'000'000;
 
+// SplitMix64 finalizer. Unsigned wraparound is deliberate. Using a fixed
+// integer mapping avoids platform-specific random distribution algorithms.
+uint64_t mix(uint64_t value)
+{
+  value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
+  return value ^ (value >> 31);
+}
+
 // The runtime configuration store holds scalar values. A CPU list uses
 // commas, and rows of the latency matrix are separated by semicolons.
 std::string_view field(std::string_view& rest, char delimiter, bool last, const char* key)
@@ -55,7 +64,8 @@ std::vector<std::vector<uint64_t>> champsim::parse_node_latencies(const char* ke
 }
 
 champsim::numa_topology::numa_topology(const runtime_config& cfg, std::size_t cpu_count, uint64_t bytes_per_node)
-    : nodes(cfg.positive_value<std::size_t>("numa.nodes", 2)), controller_latency_ns(cfg.value<uint64_t>("numa.controller_latency_ns", 0)),
+    : nodes(cfg.positive_value<std::size_t>("numa.nodes", 2)), jitter_window_cycles(cfg.positive_value<uint64_t>("numa.jitter_window_cycles", 1024)),
+      jitter_seed(cfg.value<uint64_t>("numa.jitter_seed", 0)), controller_latency_ns(cfg.value<uint64_t>("numa.controller_latency_ns", 0)),
       bandwidth_mbps(cfg.value<uint32_t>("numa.bandwidth_mbps", 0)),
       queue_size(cfg.positive_value<std::size_t>("numa.queue_size", 64)), fixed_node(cfg.value<std::size_t>("numa.fixed_node", 0)), capacity(bytes_per_node)
 {
@@ -111,6 +121,31 @@ champsim::numa_topology::numa_topology(const runtime_config& cfg, std::size_t cp
         throw std::runtime_error{"runtime config: numa.extra_latency_ns must have a zero diagonal"};
     }
   }
+
+  constexpr auto jitter = "numa.latency_jitter_ns";
+  const auto amplitudes = cfg.value<std::string>(jitter, "");
+  if (!amplitudes.empty()) {
+    latency_jitter_ns = parse_node_latencies(jitter, amplitudes, nodes);
+    for (std::size_t source = 0; source < nodes; ++source)
+      for (std::size_t home = 0; home < nodes; ++home)
+        if (latency_jitter_ns[source][home] > extra_latency_ns[source][home])
+          throw std::runtime_error{"runtime config: numa.latency_jitter_ns must not exceed the extra latency of each path (zero diagonal)"};
+  }
+}
+
+uint64_t champsim::numa_topology::path_latency_ns(std::size_t source, std::size_t home, uint64_t memory_cycles) const
+{
+  const auto base = extra_latency_ns.at(source).at(home);
+  const auto amplitude = latency_jitter_ns.empty() ? 0 : latency_jitter_ns[source][home];
+  if (amplitude == 0)
+    return base;
+
+  constexpr uint64_t stride = 0x9e3779b97f4a7c15ULL;
+  const auto path = source * 64 + home; // Node IDs are in [0, 63].
+  const auto key = mix(jitter_seed + stride * (path + 1));
+  const auto window = memory_cycles / jitter_window_cycles;
+  const auto sample = mix(key + stride * (window + 1));
+  return base - amplitude + sample % (2 * amplitude + 1);
 }
 
 std::pair<std::size_t, uint64_t> champsim::numa_topology::locate(std::size_t source_node, uint64_t physical_address)

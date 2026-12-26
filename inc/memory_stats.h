@@ -42,6 +42,7 @@ struct numa_path_stats {
   uint64_t controller_latency_ps = 0;
   // Outstanding response-bearing reads at the end of each memory tick.
   uint64_t outstanding_read_cycles = 0, read_active_cycles = 0, peak_outstanding_reads = 0;
+  uint64_t min_extra_latency_ps = 0, max_extra_latency_ps = 0;
 
   double read_mlp(uint64_t cycles) const { return cycles == 0 ? 0.0 : static_cast<double>(outstanding_read_cycles) / static_cast<double>(cycles); }
 };

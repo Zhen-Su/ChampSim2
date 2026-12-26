@@ -309,6 +309,8 @@ champsim::static_environment::static_environment(const runtime_config& cfg)
                           .perfect(cfg.value<bool>("cache.llc.perfect", false)));
   caches.back().track_writeback_cpu = cfg.value<bool>("numa.enabled", false);
   caches.back().hit_return_latency = caches.back().clock_period * cfg.value<uint32_t>("cache.llc.hit_return_latency", 0);
+  caches.back().background_interval_cycles = cfg.value<uint64_t>("cache.llc.background_interval_cycles", 0);
+  caches.back().background_seed = cfg.value<uint64_t>("cache.llc.background_seed", 0);
 
   for (std::size_t cpu = 0; cpu < defs::num_cpus; ++cpu) {
     const auto dtlb = cache_key(cpu, "DTLB");

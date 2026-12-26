@@ -52,6 +52,8 @@ void to_json(nlohmann::json& j, const CACHE::stats_type& stats)
   statsmap.emplace("prefetch issued", stats.pf_issued);
   statsmap.emplace("useful prefetch", stats.pf_useful);
   statsmap.emplace("useless prefetch", stats.pf_useless);
+  statsmap.emplace("background_attempts", stats.background_attempts);
+  statsmap.emplace("background_evictions", stats.background_evictions);
 
   uint64_t total_downstream_demands = stats.fill.total();
   for (std::size_t cpu = 0; cpu < NUM_CPUS; ++cpu)
@@ -140,6 +142,8 @@ void to_json(nlohmann::json& j, const numa_statistics& stats)
                                               {"read_bytes", counters.read_bytes},
                                               {"write_bytes", counters.write_bytes},
                                               {"extra_latency_ps", counters.extra_latency_ps},
+                                              {"min_extra_latency_ps", counters.min_extra_latency_ps},
+                                              {"max_extra_latency_ps", counters.max_extra_latency_ps},
                                               {"controller_latency_ps", counters.controller_latency_ps},
                                               {"outstanding_read_cycles", counters.outstanding_read_cycles},
                                               {"read_active_cycles", counters.read_active_cycles},

@@ -26,6 +26,7 @@
 #include <cstddef> // for size_t
 #include <cstdint> // for uint64_t, uint32_t, uint8_t
 #include <deque>
+#include <functional>
 #include <iterator> // for size
 #include <limits>   // for numeric_limits
 #include <memory>
@@ -173,6 +174,8 @@ private:
   };
   std::deque<delayed_hit> hit_responses{};
   void return_hit(const tag_lookup_type& packet, response_type response);
+  uint64_t background_elapsed = 0;
+  void sample_background_slot();
   std::array<uint8_t, 2> prefetch_asid{0xff, 0xff};
   std::vector<CACHE*> trace_peers;
   champsim::coherence_directory* directory = nullptr;
@@ -195,6 +198,9 @@ public:
   champsim::chrono::clock::duration HIT_LATENCY;
   champsim::chrono::clock::duration FILL_LATENCY;
   champsim::chrono::clock::duration hit_return_latency{};
+  // Optional external pressure on clean LLC slots, in this cache's clock.
+  uint64_t background_interval_cycles = 0;
+  uint64_t background_seed = 0;
   champsim::data::bits OFFSET_BITS;
   set_type block{static_cast<typename set_type::size_type>(NUM_SET * NUM_WAY)};
   champsim::bandwidth::maximum_type MAX_TAG, MAX_FILL;
@@ -253,6 +259,7 @@ public:
   long invalidate_entry(champsim::address inval_addr);
   void retain_warmup_lines(unsigned percent, unsigned pte_percent, const std::vector<unsigned>& by_cpu = {}, bool keep_recent = false);
   void retain_warmup_lines(unsigned percent) { retain_warmup_lines(percent, percent); }
+  static void retain_warmup_by_set(std::vector<std::reference_wrapper<CACHE>> caches, const champsim::simulation_knobs& knobs);
   // Seed an initial working set before starting the first timed phase.
   void load_initial_lines(const std::string& path, const VirtualMemory& memory);
   // Connect the other cores' private data caches once, after construction.

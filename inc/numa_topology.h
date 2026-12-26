@@ -20,11 +20,18 @@ struct numa_topology {
   std::size_t nodes;
   std::vector<std::size_t> cpu_to_node;
   std::vector<std::vector<uint64_t>> extra_latency_ns;
+  std::vector<std::vector<uint64_t>> latency_jitter_ns;
+  uint64_t jitter_window_cycles;
+  uint64_t jitter_seed;
   uint64_t controller_latency_ns;
   uint64_t bandwidth_mbps;
   std::size_t queue_size;
 
   numa_topology(const runtime_config& cfg, std::size_t cpu_count, uint64_t bytes_per_node);
+
+  // Sample by directed path and phase-relative memory clock, independently
+  // of request order, retries and activity on other paths.
+  [[nodiscard]] uint64_t path_latency_ns(std::size_t source, std::size_t home, uint64_t memory_cycles) const;
 
   // Returns the home node and byte address local to that node. The first
   // request reaching memory can place a page. Later requests, including those

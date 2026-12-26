@@ -262,6 +262,8 @@ std::vector<std::string> champsim::toml_printer::format(CACHE::stats_type stats,
   emit_table(lines, path,
              {{"name", quote(stats.name)},
               {"total_miss_latency_cycles", fmt::format("{}", stats.total_miss_latency_cycles)},
+              {"background_attempts", fmt::format("{}", stats.background_attempts)},
+              {"background_evictions", fmt::format("{}", stats.background_evictions)},
               {"miss_latency", toml_ratio(stats.total_miss_latency_cycles, demand_fills)}});
 
   // What the prefetcher did, kept apart from accesses whose type is PREFETCH:
@@ -429,6 +431,8 @@ std::vector<std::string> champsim::toml_printer::format(const numa_statistics& s
                   {"read_bytes", native_value(counters.read_bytes)},
                   {"write_bytes", native_value(counters.write_bytes)},
                   {"extra_latency_ps", native_value(counters.extra_latency_ps)},
+                  {"min_extra_latency_ps", native_value(counters.min_extra_latency_ps)},
+                  {"max_extra_latency_ps", native_value(counters.max_extra_latency_ps)},
                   {"controller_latency_ps", native_value(counters.controller_latency_ps)},
                   {"outstanding_read_cycles", native_value(counters.outstanding_read_cycles)},
                   {"read_active_cycles", native_value(counters.read_active_cycles)},

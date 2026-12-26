@@ -53,6 +53,8 @@ struct simulation_knobs {
   unsigned warmup_pte_retention_pct{100};
   std::vector<unsigned> warmup_data_by_cpu{};
   bool warmup_keep_recent{false};
+  bool warmup_set_lru{false};
+  uint64_t warmup_seed{0};
   [[nodiscard]] bool partial_warmup() const
   {
     for (auto pct : warmup_data_by_cpu)

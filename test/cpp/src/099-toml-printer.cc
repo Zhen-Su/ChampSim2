@@ -176,6 +176,8 @@ TEST_CASE("An empty cache emits the full per-CPU access matrix")
   std::vector<std::string> expected{"[cache.test_cache]",
                                     "name = \"test_cache\"",
                                     "total_miss_latency_cycles = 0",
+                                    "background_attempts = 0",
+                                    "background_evictions = 0",
                                     "miss_latency = nan",
                                     "",
                                     "[cache.test_cache.prefetch]",
@@ -212,10 +214,14 @@ TEST_CASE("Average miss latency excludes prefetch fills from its denominator")
   given.fill.set({access_type::LOAD, 0}, 10);
   given.fill.set({access_type::PREFETCH, 0}, 5);
   given.total_miss_latency_cycles = 100;
+  given.background_attempts = 13;
+  given.background_evictions = 7;
 
   const auto lines = champsim::toml_printer::format(given, "cache.test_cache");
 
   REQUIRE_THAT(lines, Catch::Matchers::Contains(std::string{"total_miss_latency_cycles = 100"}));
+  REQUIRE_THAT(lines, Catch::Matchers::Contains(std::string{"background_attempts = 13"}));
+  REQUIRE_THAT(lines, Catch::Matchers::Contains(std::string{"background_evictions = 7"}));
   REQUIRE_THAT(lines, Catch::Matchers::Contains(std::string{"load_fill = 10"}));
   REQUIRE_THAT(lines, Catch::Matchers::Contains(std::string{"prefetch_fill = 5"}));
   // 100 cycles over the 10 demand fills, with the 5 prefetch fills excluded

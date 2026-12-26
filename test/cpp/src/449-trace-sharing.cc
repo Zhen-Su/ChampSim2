@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <array>
 #include <catch.hpp>
+#include <utility>
+#include <vector>
 
 #include "cache.h"
 #include "coherence.h"
@@ -197,6 +199,185 @@ TEST_CASE_METHOD(coherent_pair, "Warmup residency can retain a recent working se
   }
 }
 
+TEST_CASE("Timed LLC pressure only evicts clean resident lines and creates no traffic", "[cache][background]")
+{
+  two_cores env;
+  auto& llc = env.llc;
+  auto& slot = llc.block.front();
+  slot.valid = true;
+  slot.prefetch = true;
+  slot.address = shared_pa;
+  env.l1[0].block.front() = slot;
+  llc.begin_phase();
+  llc._operate();
+  CHECK(slot.valid);
+  CHECK(llc.sim_stats.background_attempts == 0);
+
+  llc.background_interval_cycles = 2;
+  llc.warmup = true;
+  llc._operate();
+  llc._operate();
+  CHECK(llc.sim_stats.background_attempts == 0);
+  llc.warmup = false;
+  llc.begin_phase();
+  llc._operate();
+  CHECK(slot.valid);
+  llc._operate();
+  CHECK_FALSE(slot.valid);
+  CHECK(line_present(env.l1[0]));
+  CHECK(llc.sim_stats.pf_useless == 1);
+  llc.end_phase(0);
+  CHECK(llc.roi_stats.background_attempts == 1);
+  CHECK(llc.roi_stats.background_evictions == 1);
+
+  llc._operate();
+  llc._operate();
+  slot.valid = true;
+  slot.dirty = true;
+  llc._operate();
+  llc._operate();
+  CHECK(line_present(llc, true));
+  const auto delta = llc.sim_stats - llc.roi_stats;
+  CHECK(delta.background_attempts == 2);
+  CHECK(delta.background_evictions == 0);
+  CHECK(env.memory.RQ.empty());
+  CHECK(env.memory.WQ.empty());
+  CHECK(env.memory.PQ.empty());
+
+  llc._operate();
+  llc.begin_phase();
+  llc._operate();
+  CHECK(llc.sim_stats.background_attempts == 0);
+}
+
+TEST_CASE("LLC pressure is reproducible and keeps its interval across cache moves", "[cache][background]")
+{
+  auto pattern = [](uint64_t seed) {
+    channel upper, lower;
+    const auto make_cache = [&]() {
+      return CACHE{champsim::cache_builder{champsim::defaults::default_llc}.sets(64).ways(2).upper_levels({&upper}).lower_level(&lower)};
+    };
+    auto first = make_cache();
+    first.initialize();
+    first.warmup = false;
+    first.background_seed = seed;
+    first.background_interval_cycles = 3;
+    first.begin_phase();
+    for (auto& line : first.block)
+      line.valid = true;
+    first._operate();
+    CACHE second{std::move(first)};
+    second._operate();
+    auto last = make_cache();
+    last = std::move(second);
+    last._operate();
+    CHECK(last.sim_stats.background_attempts == 1);
+    CHECK(last.sim_stats.background_evictions == 1);
+    for (int cycle = 0; cycle < 48; ++cycle)
+      last._operate();
+    CHECK(last.sim_stats.background_attempts == 17);
+    std::vector<bool> valid;
+    for (const auto& line : last.block)
+      valid.push_back(line.valid);
+    return valid;
+  };
+  const auto initial = pattern(5);
+  CHECK(initial == pattern(5));
+  CHECK(initial != pattern(6));
+}
+
+TEST_CASE("Warmup contention retains recent lines independently in each set", "[cache][warmup]")
+{
+  channel up, down;
+  CACHE llc{champsim::cache_builder{champsim::defaults::default_llc}.name("LLC").sets(2).ways(4).upper_levels({&up}).lower_level(&down)};
+  for (std::size_t i = 0; i < 8; ++i) {
+    auto& line = llc.block[i];
+    line.valid = true;
+    line.address = champsim::address{(2 * (i % 4 + 1) + i / 4) * 64};
+    line.warmup_touch = i + 1;
+  }
+  champsim::simulation_knobs knobs;
+  knobs.warmup_retention_pct = 50;
+  SECTION("a hotter set cannot take all the ways")
+  {
+    CACHE::retain_warmup_by_set({llc}, knobs);
+    for (std::size_t i = 0; i < 8; ++i)
+      CHECK(llc.block[i].valid == (i % 4 >= 2));
+  }
+  SECTION("the LLC fill determines the stream, but a private hit refreshes the block")
+  {
+    two_cores pair;
+    auto& first = pair.l1[0].block[0];
+    first = llc.block[0];
+    first.warmup_touch = 20;
+    auto& second = pair.l1[1].block[0];
+    second = first;
+    second.cpu = 1;
+    auto& stale = pair.l2[0].block[0];
+    stale = llc.block[1];
+    llc.block[2].cpu = llc.block[3].cpu = 1;
+    knobs.warmup_data_by_cpu = {50, 0};
+    CACHE::retain_warmup_by_set({pair.l1[1], pair.l2[0], llc, pair.l1[0]}, knobs);
+    CHECK(first.valid);
+    CHECK(second.valid);
+    CHECK(llc.block[0].valid);
+    CHECK_FALSE(stale.valid);
+    CHECK_FALSE(llc.block[1].valid);
+    CHECK_FALSE(llc.block[2].valid);
+    CHECK_FALSE(llc.block[3].valid);
+  }
+  SECTION("a dirty copy protects the entire block and private-only lines remain eligible")
+  {
+    two_cores pair;
+    auto& private_lines = pair.l1[0].block;
+    private_lines[0] = llc.block[0];
+    private_lines[0].dirty = true;
+    private_lines[1] = llc.block[1];
+    private_lines[1].page_table = true;
+    private_lines[2].valid = true;
+    private_lines[2].address = champsim::address{0x8000};
+    knobs.warmup_retention_pct = 0;
+    CACHE::retain_warmup_by_set({llc, pair.l1[0]}, knobs);
+    CHECK(private_lines[0].valid);
+    CHECK(llc.block[0].valid);
+    CHECK(private_lines[1].valid);
+    CHECK(llc.block[1].valid);
+    CHECK_FALSE(private_lines[2].valid);
+    knobs.warmup_pte_retention_pct = 0;
+    CACHE::retain_warmup_by_set({llc, pair.l1[0]}, knobs);
+    CHECK_FALSE(private_lines[1].valid);
+    CHECK_FALSE(llc.block[1].valid);
+    CHECK(private_lines[0].dirty);
+  }
+}
+
+TEST_CASE("Fractional warmup ways are repeatable and seed-sensitive in sparse sets", "[cache][warmup]")
+{
+  auto pattern = [](uint64_t seed) {
+    channel up, down;
+    CACHE cache{champsim::cache_builder{champsim::defaults::default_llc}.sets(128).ways(1).upper_levels({&up}).lower_level(&down)};
+    for (std::size_t i = 0; i < cache.block.size(); ++i) {
+      cache.block[i].valid = true;
+      cache.block[i].address = champsim::address{(i + 128) * 64};
+    }
+    champsim::simulation_knobs knobs;
+    knobs.warmup_seed = seed;
+    knobs.warmup_retention_pct = 101;
+    REQUIRE_THROWS_AS(CACHE::retain_warmup_by_set({cache}, knobs), std::invalid_argument);
+    knobs.warmup_retention_pct = 50;
+    CACHE::retain_warmup_by_set({cache}, knobs);
+    std::vector<bool> result;
+    for (const auto& line : cache.block)
+      result.push_back(line.valid);
+    return result;
+  };
+  const auto first = pattern(24);
+  CHECK(first == pattern(24));
+  CHECK(first != pattern(25));
+  CHECK(std::count(first.begin(), first.end(), true) > 0);
+  CHECK(std::count(first.begin(), first.end(), false) > 0);
+}
+
 TEST_CASE_METHOD(coherent_pair, "Warmup can retain page table lines separately from ordinary data", "[cache][warmup]")
 {
   auto& cache = env.l1[0];
@@ -224,8 +405,17 @@ TEST_CASE_METHOD(coherent_pair, "Discarded warmup copies no longer require inval
 {
   env.issue(access_packet(0, access_type::LOAD));
   REQUIRE(line_present(env.l1[0]));
-  for (auto* cache : env.caches)
-    cache->retain_warmup_lines(0);
+  SECTION("physical hash")
+  {
+    for (auto* cache : env.caches)
+      cache->retain_warmup_lines(0);
+  }
+  SECTION("set contention")
+  {
+    champsim::simulation_knobs knobs;
+    knobs.warmup_retention_pct = 0;
+    CACHE::retain_warmup_by_set({env.llc, env.l1[0], env.l2[0], env.l1[1], env.l2[1]}, knobs);
+  }
   REQUIRE_FALSE(line_present(env.l1[0]));
   dir.reset_stats();
   env.issue(access_packet(1, access_type::WRITE));

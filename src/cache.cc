@@ -22,6 +22,8 @@
 #include <fstream>
 #include <iomanip>
 #include <numeric>
+#include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <fmt/core.h>
 
@@ -37,14 +39,16 @@
 #include "vmem.h"
 
 CACHE::CACHE(CACHE&& other)
-    : operable(other), hit_responses(std::move(other.hit_responses)), prefetch_asid(other.prefetch_asid), trace_peers(std::move(other.trace_peers)),
+    : operable(other), hit_responses(std::move(other.hit_responses)), background_elapsed(other.background_elapsed), prefetch_asid(other.prefetch_asid),
+      trace_peers(std::move(other.trace_peers)),
       directory(other.directory),
       directory_cpu(other.directory_cpu), initial_lines(std::move(other.initial_lines)), directory_level(other.directory_level),
 
       upper_levels(std::move(other.upper_levels)), lower_level(std::move(other.lower_level)), lower_translate(std::move(other.lower_translate)),
 
       cpu(other.cpu), NAME(std::move(other.NAME)), NUM_SET(other.NUM_SET), NUM_WAY(other.NUM_WAY), MSHR_SIZE(other.MSHR_SIZE), PQ_SIZE(other.PQ_SIZE),
-      HIT_LATENCY(other.HIT_LATENCY), FILL_LATENCY(other.FILL_LATENCY), hit_return_latency(other.hit_return_latency), OFFSET_BITS(other.OFFSET_BITS),
+      HIT_LATENCY(other.HIT_LATENCY), FILL_LATENCY(other.FILL_LATENCY), hit_return_latency(other.hit_return_latency),
+      background_interval_cycles(other.background_interval_cycles), background_seed(other.background_seed), OFFSET_BITS(other.OFFSET_BITS),
       block(std::move(other.block)), MAX_TAG(other.MAX_TAG),
       MAX_FILL(other.MAX_FILL), prefetch_as_load(other.prefetch_as_load), match_offset_bits(other.match_offset_bits), virtual_prefetch(other.virtual_prefetch),
       track_writeback_cpu(other.track_writeback_cpu), perfect(other.perfect), vmem(other.vmem), pref_activate_mask(std::move(other.pref_activate_mask)),
@@ -61,6 +65,9 @@ auto CACHE::operator=(CACHE&& other) -> CACHE&
 {
   initial_lines = std::move(other.initial_lines);
   hit_return_latency = other.hit_return_latency;
+  background_elapsed = other.background_elapsed;
+  background_interval_cycles = other.background_interval_cycles;
+  background_seed = other.background_seed;
   hit_responses = std::move(other.hit_responses);
   this->clock_period = other.clock_period;
   this->current_time = other.current_time;
@@ -642,9 +649,43 @@ void CACHE::return_hit(const tag_lookup_type& packet, response_type response)
     ret->push_back(response);
 }
 
+namespace
+{
+// SplitMix64 indexed by event number. Results do not depend on the order
+// in which other components run or on a library's random distribution.
+uint64_t pressure_sample(uint64_t seed, uint64_t index)
+{
+  uint64_t x = seed + (index + 1) * 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return x ^ (x >> 31);
+}
+} // namespace
+
+void CACHE::sample_background_slot()
+{
+  // Sample one physical slot without retry. Empty ways absorb pressure and
+  // dirty lines cannot be dropped without modeling their writeback. Removal
+  // affects neither private copies nor outstanding transactions.
+  const auto slot = pressure_sample(background_seed, sim_stats.background_attempts++) % block.size();
+  auto& line = block[slot];
+  if (!line.valid || line.dirty)
+    return;
+  if (line.prefetch)
+    ++sim_stats.pf_useless;
+  line.valid = false;
+  ++sim_stats.background_evictions;
+}
+
 long CACHE::operate()
 {
   long progress{0};
+  // Charge pressure before this tick's lookups and fills. An external
+  // eviction is not forward progress for the simulated workload.
+  if (background_interval_cycles != 0 && !warmup && !perfect && ++background_elapsed == background_interval_cycles) {
+    background_elapsed = 0;
+    sample_background_slot();
+  }
   while (!hit_responses.empty() && hit_responses.front().ready <= current_time) {
     const auto& hit = hit_responses.front();
     for (auto* ret : hit.destinations)
@@ -905,6 +946,94 @@ void CACHE::retain_warmup_lines(unsigned percent, unsigned pte_percent, const st
       return std::tie(a->warmup_touch, a->address) > std::tie(b->warmup_touch, b->address);
     });
     std::for_each(cut, lines.end(), [&](auto* line) { evict(*line); });
+  }
+}
+
+void CACHE::retain_warmup_by_set(std::vector<std::reference_wrapper<CACHE>> caches, const champsim::simulation_knobs& knobs)
+{
+  const auto& quotas = knobs.warmup_data_by_cpu;
+  if (knobs.warmup_retention_pct > 100 || knobs.warmup_pte_retention_pct > 100 ||
+      std::any_of(quotas.begin(), quotas.end(), [](auto pct) { return pct > 100; }))
+    throw std::invalid_argument{"warmup retention must be in [0,100]"};
+
+  // One decision per physical block. Prefer its LLC set, then the largest
+  // remaining cache for lines that survive only in non-inclusive private caches.
+  caches.erase(std::remove_if(caches.begin(), caches.end(), [](const CACHE& c) { return c.vmem != nullptr || c.perfect; }), caches.end());
+  std::stable_sort(caches.begin(), caches.end(), [](const CACHE& a, const CACHE& b) {
+    if ((a.NAME == "LLC") != (b.NAME == "LLC"))
+      return a.NAME == "LLC";
+    if (a.block.size() != b.block.size())
+      return a.block.size() > b.block.size();
+    return a.NAME < b.NAME;
+  });
+  struct resident {
+    uint64_t touch = 0;
+    bool dirty = false, pte = false, assigned = false, discard = false;
+  };
+  const auto id = [](const BLOCK& line) { return champsim::block_number{line.address}.to<uint64_t>(); };
+  std::unordered_map<uint64_t, resident> state;
+  for (const CACHE& cache : caches) {
+    for (const auto& line : cache.block) {
+      if (!line.valid)
+        continue;
+      auto& entry = state[id(line)];
+      entry.dirty |= line.dirty;
+      entry.pte |= line.page_table;
+      entry.touch = std::max(entry.touch, line.warmup_touch);
+    }
+  }
+
+  // Round fractional ways stochastically using a repeatable, traversal-
+  // independent sample. Sparse one-line sets must still obey the quota in
+  // expectation. Use the same set pressure for all requesters in that set.
+  const auto sample = [seed = knobs.warmup_seed](uint64_t set) { return pressure_sample(seed, set) % 100; };
+  struct candidate {
+    std::size_t stream;
+    uint64_t physical;
+    resident* entry;
+  };
+  std::vector<candidate> lines;
+  for (const CACHE& cache : caches) {
+    for (std::size_t set = 0; set < cache.NUM_SET; ++set) {
+      lines.clear();
+      for (std::size_t way = 0; way < cache.NUM_WAY; ++way) {
+        const auto& line = cache.block[set * cache.NUM_WAY + way];
+        if (!line.valid)
+          continue;
+        const auto key = id(line);
+        auto& entry = state.at(key);
+        if (entry.assigned || entry.dirty)
+          continue;
+        entry.assigned = true;
+        if (entry.pte) {
+          // Same independent selection as the existing PTE policy.
+          entry.discard = (((key * 0x9e3779b97f4a7c15ULL) >> 32) * 100 >> 32) >= knobs.warmup_pte_retention_pct;
+        } else {
+          lines.push_back({std::min<std::size_t>(line.cpu, quotas.size()), key, &entry});
+        }
+      }
+      std::sort(lines.begin(), lines.end(), [](const candidate& a, const candidate& b) {
+        return std::tie(a.stream, a.entry->touch, a.physical) > std::tie(b.stream, b.entry->touch, b.physical);
+      });
+      for (auto first = lines.begin(); first != lines.end();) {
+        const auto stream = first->stream;
+        const auto end = std::find_if(first, lines.end(), [stream](const auto& x) { return x.stream != stream; });
+        const auto quota = stream < quotas.size() ? quotas[stream] : knobs.warmup_retention_pct;
+        const auto scaled = static_cast<uint64_t>(std::distance(first, end)) * quota;
+        const auto keep = scaled / 100 + (sample(set) < scaled % 100);
+        std::for_each(first + static_cast<std::ptrdiff_t>(keep), end, [](const auto& x) { x.entry->discard = true; });
+        first = end;
+      }
+    }
+  }
+  for (CACHE& cache : caches) {
+    for (auto& line : cache.block) {
+      if (line.valid && state.at(id(line)).discard) {
+        if (cache.directory)
+          cache.directory->evict(line.address, cache.directory_cpu, cache.directory_level);
+        line.valid = false;
+      }
+    }
   }
 }
 
@@ -1244,6 +1373,7 @@ void CACHE::initialize()
 
 void CACHE::begin_phase()
 {
+  background_elapsed = 0;
   stats_type new_roi_stats;
   stats_type new_sim_stats;
 
@@ -1265,6 +1395,8 @@ void CACHE::end_phase(unsigned finished_cpu)
 {
   finished_cpu = finished_cpu;
   roi_stats.total_miss_latency_cycles = sim_stats.total_miss_latency_cycles;
+  roi_stats.background_attempts = sim_stats.background_attempts;
+  roi_stats.background_evictions = sim_stats.background_evictions;
 
   roi_stats.hits = sim_stats.hits;
   roi_stats.misses = sim_stats.misses;

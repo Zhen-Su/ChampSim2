@@ -232,6 +232,15 @@ int main(int argc, char** argv) // NOLINT(bugprone-exception-escape)
     if (sim_knobs.warmup_pte_retention_pct > 100)
       throw std::runtime_error{"runtime config: sim.warmup_pte_retention_pct must be in [0,100]"};
     sim_knobs.warmup_keep_recent = runtime_cfg.value<bool>("sim.warmup_keep_recent", false);
+    const auto policy = runtime_cfg.value<std::string>("sim.warmup_policy", sim_knobs.warmup_keep_recent ? "recent" : "hash");
+    if (policy != "hash" && policy != "recent" && policy != "set_lru")
+      throw std::runtime_error{"runtime config: sim.warmup_policy must be hash, recent or set_lru"};
+    if (sim_knobs.warmup_keep_recent && policy != "recent")
+      throw std::runtime_error{"runtime config: sim.warmup_keep_recent=true conflicts with sim.warmup_policy"};
+    sim_knobs.warmup_keep_recent = policy == "recent";
+    runtime_cfg.override_effective("sim.warmup_keep_recent", sim_knobs.warmup_keep_recent);
+    sim_knobs.warmup_set_lru = policy == "set_lru";
+    sim_knobs.warmup_seed = runtime_cfg.value<uint64_t>("sim.warmup_seed", 0);
     for (std::size_t i = 0; i < NUM_CPUS; ++i) {
       const auto key = fmt::format("sim.cpu{}.warmup_retention_pct", i);
       const auto pct = runtime_cfg.value<unsigned>(key, sim_knobs.warmup_retention_pct);
