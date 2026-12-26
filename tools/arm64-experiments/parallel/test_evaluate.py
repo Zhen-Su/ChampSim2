@@ -168,6 +168,19 @@ class MeasurementTest(unittest.TestCase):
         self.assertEqual(float(row['read_mlp']), 2)
         self.assertEqual(row['core_retention_pct'], '100,100')
 
+    def test_selected_round_and_override_of_automatic_policy(self):
+        args = self.options('--memory-round', '2', '--set', 'sim.warmup_keep_recent=true')
+        self.rows[3]['cycles'] = 750
+        self.save()
+        estimates = {'sim.warmup_policy': 'set_lru', 'sim.warmup_retention_pct': 70}
+        with patch('evaluate.memory_state', return_value=('repeated', 1, estimates)), \
+                patch('evaluate.subprocess.run', side_effect=self.simulate) as run:
+            evaluate(args)
+        self.assertNotIn('sim.warmup_policy=set_lru', run.call_args.args[0])
+        row, = read_csv(args.output / 'summary.csv')
+        self.assertEqual(row['native_round_cycles'], '750')
+        self.assertEqual(float(row['round_cycle_error_pct']), -20.0)
+
     def test_manual_quota_replaces_automatic_per_worker_estimates(self):
         args = self.options('--set', 'sim.warmup_retention_pct=25')
         estimates = {'sim.warmup_retention_pct': 65, 'sim.cpu0.warmup_retention_pct': 80,

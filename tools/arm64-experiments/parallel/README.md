@@ -83,6 +83,8 @@ cat "$out/comparison/summary.csv"
 |---|---|
 | `--memory-state first` | 只计首轮，和真机首轮比较。匹配的标准 `lookup` 仍启用校准过的寄存器容量 |
 | `--memory-state repeated` | 只跑有匹配探针的重复访问，找不到匹配时报告错误 |
+| `--memory-model baseline` | 用同一份探针重现上一版的中位数估计、按块采样及固定时延。默认 `pressure` 启用新版估计。两者都不自动开启持续驱逐 |
+| `--memory-round N` | 选择探针的第 N 轮状态，N 从 2 开始，首轮用 `--memory-state first`。需要对应的探针记录 |
 | `--warmup-passes N` | 手动指定预热轮数，跳过探针估计和寄存器调整。不要与 `first` 或 `repeated` 合用 |
 | `--memory-probes FILE` | 换用自己的测量摘要。换机器时请重测，并核对 CPU、缓存和控制器配置 |
 
@@ -92,9 +94,11 @@ cat "$out/comparison/summary.csv"
 
 模拟器默认保留全部预热内容。部分保留要求非零预热，比例均为 0 到 100 的整数。脏行、TLB、在途事务和预测器不会被清空，取 0 仍与冷启动不同。
 
-- `sim.warmup_retention_pct` 控制按物理块号保留的干净缓存行比例。`sim.warmup_pte_retention_pct` 单独控制页表行，默认为全局比例。自动重复模式保留预热结束时仍在缓存中的页表行。
+- `sim.warmup_retention_pct` 控制干净缓存行的保留比例。`sim.warmup_pte_retention_pct` 单独控制页表行，默认为全局比例。自动重复模式保留预热结束时仍在缓存中的页表行。
 - `sim.cpu0.warmup_retention_pct`、`sim.cpu1.warmup_retention_pct` 可按填入缓存行的请求核单独设置非页表行的保留率。双核查询从同一批次的两线程计数推算。显式传入 `--set sim.warmup_retention_pct=80` 会清除脚本估计的逐核值。显式指定的逐核值仍优先。
-- 可选 `--set sim.warmup_keep_recent=true` 在每级缓存中按核优先保留最近访问的非页表干净行。此模式用来比较未命中集中或分散时的差异。默认仍按物理块号采样。
+- 匹配内置 64 MiB 重复读探针和标准配置时，脚本采用 `sim.warmup_policy=set_lru` 和[鲲鹏时延波动矩阵](../../../configs/kunpeng-jitter.toml)。`--set sim.warmup_policy=hash` 恢复按物理块号采样。`--set sim.warmup_keep_recent=true` 在每级缓存中按核保留最近访问的干净行。可用 `--set 'numa.latency_jitter_ns=0,0,0,0;0,0,0,0;0,0,0,0;0,0,0,0'` 单独关闭波动。
+- 估算的驻留率已经包含真机运行时的竞争。需要研究计时阶段额外驱逐的影响时，用 `--set cache.llc.background_interval_cycles=16` 等显式设置，与默认值 0 对照。查看 `background_attempts` 和 `background_evictions` 区分采样次数与实际驱逐数。详见[缓存竞争示例](../../../docs/cache-residency.md)。
+- `--memory-round` 以对应轮次的独立探针估计驻留率，仍只预热一遍。若真机样本也包含该轮，`summary.csv` 的 `native_round_cycles` 与 `round_cycle_error_pct` 给出对应轮次的对照。原有 `cycle_error_pct` 始终对比所有轮次的中位数。选择第 N 轮不会用真机第 N 轮周期校准参数。
 - `summary.csv` 的 `core_retention_pct` 按 vCPU 顺序记录实际参数。`retention_pct` 为全局值。`read_mlp` 是所有路径的在途读周期总和除以内存时钟周期数。各路径的峰值、活跃时间和平均并行度在 `stats.toml` 的 `phase.simulation.roi.numa` 下。详见[统计口径](../../../docs/numa.md)与[校准验证](../../../docs/kunpeng-residency/README.md)。
 
 需要估计保留比例时，在鲲鹏上单独编译读未命中探针，并用相同节点放置、独立步数采集。示例使用单核和本地内存，CPU 号按实际拓扑修改。另选新的输出目录，保留原始采集程序与校验文件。
@@ -118,9 +122,9 @@ python3 "$tool/evaluate.py" "$data/suite/smalllookup1" "$data/samples/smalllooku
   --binary "$sim1" --warmup-passes 1 --set "$setting" --set sim.warmup_pte_retention_pct=100 -o "$p/repeat"
 ```
 
-探针要求两个辅助计数器均可用。`residency.py` 要求同组文件的访问类型、工作集大小和节点放置一致。`memory_profile.py` 可混合多个放置和步数，按组匹配。普通查询以首轮为基准计算后续 LLC 读未命中的中位降幅，双核在总未命中居中的轮次分别计算两线程降幅。该比例是有效驻留估计，受翻译、共享资源和计数器定义影响。不要用待评分的周期反推参数。
+探针要求两个辅助计数器均可用。`residency.py` 要求同组文件的访问类型、工作集大小和节点放置一致。`memory_profile.py` 可混合多个放置和步数，按组匹配。单核查询通过留出完整步数验证，选择邻近步数的范围，再用预期首次触及行数和实测首轮未命中估计基准。双核仍在总未命中居中的轮次分别计算两线程降幅。新摘要的 `lookup_misses` 以空格分隔轮次、冒号分隔同轮线程。该比例是有效驻留估计，受翻译、共享资源和计数器定义影响。不要用待评分的周期反推参数。
 
-在本文的 2.9 GHz 鲲鹏配置上，给 `memory_profile.py` 增加 `--kunpeng-latency docs/kunpeng-numa.csv`，可用独立长链测量和全驻留模拟的每步 111 周期估计大工作集依赖链的保留率。省略时继续使用每份探针的首轮和原先的每步 96 周期估计。旧版摘要沿用原有统一比例。
+在本文的 2.9 GHz 鲲鹏配置上，给 `memory_profile.py` 增加 `--kunpeng-latency docs/kunpeng-numa.csv`，可用独立长链测量和全驻留模拟的每步 111 周期估计大工作集依赖链的保留率。新摘要优先选择超出 LLC 容量的部分足以覆盖一次完整访问窗口的探针，至少需要两份，否则保留全部匹配探针。省略该参数时继续使用每份探针的首轮和原先的每步 96 周期估计。两种旧版摘要保持原估计方式，未记录分轮未命中的旧查询摘要不能指定轮次。
 
 若独立的指针链已确认超过私有缓存且稳定命中 LLC，可额外给 `residency.py` 传入 `--hit-baseline N`。N 是同配置下把 `cache.llc.hit_return_latency` 置零后实测的模拟热链每步周期。此时输出两行，各用一个 `--set` 传入。大于 LLC 的链或有大量内存访问的情况不适合推算命中返回时间。参考[本次校准的适用范围](../../../docs/kunpeng-fidelity/README.md)。
 

@@ -145,16 +145,23 @@ def memory_state(args, meta, nodes, home, profile):
         profile['vmem'].setdefault('shared_page_tables', True)
     check(args.memory_state == 'auto' or args.warmup_passes is None,
           'choose either --memory-state or --warmup-passes')
+    if args.memory_round is not None:
+        check(args.memory_state != 'first' and args.warmup_passes is None and args.memory_round >= 2,
+              'memory round requires automatic or repeated replay and a round >= 2')
     if args.warmup_passes is not None:
         return 'manual', args.warmup_passes, {}
     standard = all(getattr(args, key).resolve() == ROOT / 'configs' / filename for key, filename in
                    [('profile', 'kunpeng.toml'), ('numa', 'kunpeng-numa.toml'), ('coherence', 'kunpeng-coherence.toml')])
     if not standard and args.memory_probes == MEMORY_PROBES:
-        check(args.memory_state != 'repeated', 'provide matching --memory-probes for a custom configuration')
+        check(args.memory_state != 'repeated' and args.memory_round is None,
+              'provide matching --memory-probes for a custom configuration')
         return 'first', 0, {}
-    estimates = repeat_settings(meta['workload'], nodes, home, meta['kib'], meta['steps'], args.memory_probes)
+    baseline = args.memory_model == 'baseline'
+    estimates = repeat_settings(meta['workload'], nodes, home, meta['kib'], meta['steps'], args.memory_probes,
+                                memory_round=args.memory_round, baseline=baseline)
     if estimates is None:
-        check(args.memory_state != 'repeated', 'no matching probes for this footprint, placement and access pattern')
+        check(args.memory_state != 'repeated' and args.memory_round is None,
+              'no matching probes for this footprint, placement and access pattern')
         return 'first', 0, {}
     if standard and meta['workload'] == 'lookup':
         # Effective rename capacity measured on independent streaming index
@@ -162,6 +169,10 @@ def memory_state(args, meta, nodes, home, profile):
         profile['ooo_cpu']['cpu0']['register_file_size'] = 176
     if args.memory_state == 'first':
         return 'first', 0, {}
+    if not baseline and standard and args.memory_probes == MEMORY_PROBES and meta['kib'] == 65536:
+        estimates['sim.warmup_policy'] = 'set_lru'
+        jitter = tomllib.loads((ROOT / 'configs/kunpeng-jitter.toml').read_text())['numa']
+        estimates['numa.latency_jitter_ns'] = jitter['latency_jitter_ns']
     return 'repeated', 1, estimates
 
 
@@ -186,6 +197,8 @@ def evaluate(args):
     for setting in args.overrides:
         key, _, value = setting.partition('=')
         check(key.strip() and value.strip(), 'expected --set KEY=VALUE')
+        if key.strip() == 'sim.warmup_keep_recent':
+            estimates.pop('sim.warmup_policy', None)
         if key.strip() == 'sim.warmup_retention_pct':
             # A single explicit quota replaces all automatically inferred ones.
             for i in range(cores):
@@ -262,9 +275,25 @@ def evaluate(args):
     # All source paths share the same memory clock. Only sum their time
     # integrals, never their individual peaks or conditional averages.
     ticks = numa.get('memory_cycles', 0)
-    occupied = sum(path['outstanding_read_cycles'] for key, node in numa.items() if key.startswith('node')
-                   for dest, path in node.items() if dest.startswith('to_node')) if ticks else 0
+    paths = [(key[4:], dest[7:], path) for key, node in numa.items() if key.startswith('node')
+             for dest, path in node.items() if dest.startswith('to_node')]
+    occupied = sum(path['outstanding_read_cycles'] for _, _, path in paths) if ticks else 0
+    remote = [p for src, dst, p in paths if src != dst and (p.get('reads') or p.get('writes'))]
+    llc = roi.get('cache', {}).get('llc', {})
+    llc_cfg = cfg.get('cache', {}).get('llc', {})
     row.update(warmup_passes=passes, memory_state=state,
+               memory_round=args.memory_round or '',
+               warmup_policy=sim.get('warmup_policy', 'hash') if passes else '',
+               warmup_seed=sim.get('warmup_seed', 0) if passes else '',
+               background_interval_cycles=llc_cfg.get('background_interval_cycles', 0),
+               background_seed=llc_cfg.get('background_seed', 0),
+               background_attempts=llc.get('background_attempts', 0),
+               background_evictions=llc.get('background_evictions', 0),
+               latency_jitter_ns=cfg['numa'].get('latency_jitter_ns', ''),
+               jitter_window_cycles=cfg['numa'].get('jitter_window_cycles', ''),
+               jitter_seed=cfg['numa'].get('jitter_seed', ''),
+               remote_min_extra_ps=min((p['min_extra_latency_ps'] for p in remote if 'min_extra_latency_ps' in p), default=''),
+               remote_max_extra_ps=max((p['max_extra_latency_ps'] for p in remote if 'max_extra_latency_ps' in p), default=''),
                shared_page_tables=cfg['vmem'].get('shared_page_tables', False),
                retention_pct=default_pct if passes else '',
                core_retention_pct=','.join(map(str, quotas)) if passes else '',
@@ -274,6 +303,9 @@ def evaluate(args):
                probe_sha256=sha256(args.memory_probes) if estimates else '',
                first_cycle_error_pct=error(max(cycles), row['native_first_cycles']),
                later_cycle_error_pct=error(max(cycles), row['native_later_cycles']))
+    if args.memory_round is not None and args.memory_round <= len(rounds):
+        selected = rounds[args.memory_round - 1]['cycles']
+        row.update(native_round_cycles=selected, round_cycle_error_pct=error(max(cycles), selected))
     for name, records in [('cores', per_core), ('rounds', rounds), ('summary', [row])]:
         with (out / (name + '.csv')).open('x', newline='') as stream:
             writer = csv.DictWriter(stream, fieldnames=list(records[0]))
@@ -295,6 +327,10 @@ def parse_args(argv=None):
     p.add_argument('--memory-state', choices=['auto', 'first', 'repeated'], default='auto',
                    help='auto uses independent repeat probes for supported reads and first-pass replay otherwise')
     p.add_argument('--memory-probes', type=Path, default=MEMORY_PROBES, help='calibration CSV from memory_profile.py')
+    p.add_argument('--memory-model', choices=['pressure', 'baseline'], default='pressure',
+                   help='use the pressure-aware estimates or reproduce the previous median probe baseline')
+    p.add_argument('--memory-round', type=int, metavar='N',
+                   help='use probe round N (2 or later) instead of the median repeated state')
     p.add_argument('--warmup-passes', type=int, metavar='N',
                    help='manual warmup with N complete passes, bypassing the automatic probe profile')
     p.add_argument('--set', dest='overrides', action='append', default=[], metavar='KEY=VALUE',
