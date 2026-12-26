@@ -12,6 +12,7 @@ import sys
 import tomllib
 
 from native import sha256
+from batch_state import CALIBRATION, LOOKUP, adapt, load_observation
 from memory_profile import DEFAULT as MEMORY_PROBES, repeat_settings
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -185,6 +186,20 @@ def evaluate(args):
     check(topology['enabled'] and 0 <= home < topology['nodes'], 'native memory node outside the simulated topology')
     mapping = ','.join(map(str, nodes))
     state, passes, estimates = memory_state(args, meta, nodes, home, profile)
+    observation = load_observation(args.native, samples)
+    batch = {}
+    eligible = state == 'repeated' and estimates.get('sim.warmup_policy') == 'set_lru'
+    if args.memory_model == 'adaptive':
+        check(eligible, 'adaptive requires a matching 64 MiB repeated read with the standard Kunpeng profiles')
+    if eligible and (args.memory_model == 'adaptive' or
+                     (args.memory_model == 'auto' and observation and observation['runs'])):
+        baseline = repeat_settings(meta['workload'], nodes, home, meta['kib'], meta['steps'],
+                                   args.memory_probes, baseline=True)
+        if args.memory_round is not None:
+            # A requested probe round supersedes the median prior.
+            baseline = estimates
+        estimates, batch = adapt(estimates, baseline, meta['workload'], nodes, home, meta['kib'],
+                                 meta['steps'], observation, args.memory_round)
     config = expand(profile, cores, mapping, topology['nodes'])
     if args.livelock_period is not None:
         check(args.livelock_period > 0, 'livelock period must be positive')
@@ -281,6 +296,38 @@ def evaluate(args):
     remote = [p for src, dst, p in paths if src != dst and (p.get('reads') or p.get('writes'))]
     llc = roi.get('cache', {}).get('llc', {})
     llc_cfg = cfg.get('cache', {}).get('llc', {})
+    occupancy = llc.get('occupancy', {})
+    if occupancy:
+        capacity = occupancy['capacity_lines']
+        check(capacity > 0, 'invalid LLC capacity')
+        row['llc_capacity_lines'] = capacity
+        for phase in ('start', 'end'):
+            valid, dirty, pte = [occupancy[f'{phase}_{kind}_lines'] for kind in ('valid', 'dirty', 'pte')]
+            check(0 <= dirty <= valid <= capacity and 0 <= pte <= valid, 'invalid LLC occupancy')
+            row[f'llc_{phase}_valid_lines'] = valid
+            row[f'llc_{phase}_pct'] = round(100 * valid / capacity, 6)
+    if observation:
+        row['llc_sha256'] = observation['digest']
+        if observation['during']:
+            row['host_llc_samples'] = len(observation['during'])
+            row['host_llc_overlapping_samples'] = sum(
+                any(s['start_ns'] < int(r['end_ns']) and s['end_ns'] > int(r['start_ns']) for r in samples)
+                for s in observation['during'])
+        for moment in ('before', 'after'):
+            snapshot = observation[moment]
+            row[f'host_llc_{moment}_status'] = snapshot['status']
+            row[f'host_llc_{moment}_bytes'] = ','.join(
+                str(d['occupancy_bytes']) if d['occupancy_bytes'] is not None else '' for d in snapshot['domains'])
+    if batch:
+        row['batch_source'] = batch['source']
+        row['batch_prior_pct'] = ','.join(map(str, batch['prior']))
+        row['batch_weights'] = ','.join(f'{v:.6f}' for v in batch['weights'])
+        if meta['workload'] == 'chase' and batch['misses_per_step']:
+            row['chain_calibration_sha256'] = sha256(CALIBRATION)
+        if meta['workload'] == 'lookup' and batch['misses_per_step']:
+            row['lookup_calibration_sha256'] = sha256(LOOKUP)
+        batch['effective'] = quotas
+        (out / 'batch.json').write_text(json.dumps(batch, indent=2) + '\n')
     row.update(warmup_passes=passes, memory_state=state,
                memory_round=args.memory_round or '',
                warmup_policy=sim.get('warmup_policy', 'hash') if passes else '',
@@ -327,8 +374,8 @@ def parse_args(argv=None):
     p.add_argument('--memory-state', choices=['auto', 'first', 'repeated'], default='auto',
                    help='auto uses independent repeat probes for supported reads and first-pass replay otherwise')
     p.add_argument('--memory-probes', type=Path, default=MEMORY_PROBES, help='calibration CSV from memory_profile.py')
-    p.add_argument('--memory-model', choices=['pressure', 'baseline'], default='pressure',
-                   help='use the pressure-aware estimates or reproduce the previous median probe baseline')
+    p.add_argument('--memory-model', choices=['auto', 'adaptive', 'pressure', 'baseline'], default='auto',
+                   help='adapt matching Kunpeng reads, or reproduce the pressure or baseline controls')
     p.add_argument('--memory-round', type=int, metavar='N',
                    help='use probe round N (2 or later) instead of the median repeated state')
     p.add_argument('--warmup-passes', type=int, metavar='N',

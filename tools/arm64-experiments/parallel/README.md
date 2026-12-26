@@ -75,6 +75,36 @@ cat "$out/comparison/summary.csv"
 
 汇总 IPC 用每轮总指令数除以该轮最长的线程计数周期，再对各轮取中位数。若周期的中位绝对偏差超过中位数的 10%，标记 `variable_cycles`。任一轮的共同执行时间低于总窗口的 50%，标记 `low_overlap`。这些标记用于提示复测，数据仍然保留。原生只控制数据缓冲的放置，模拟器会把全部页固定到同一节点。查看[实测对照和限制](../../../docs/kunpeng-p0/README.md)。
 
+## 按真机批次估算 LLC 驻留
+
+要观察不同批次的缓存状态，可用 `CHAMPSIM_PMU_LL` 版静态程序同时采集 trace 和真机计数。需要用户态 PMU 访问权限。每次运行使用新的输出目录。在仓库根目录执行，内核、采集工具和模拟器的准备方法同上。
+
+```bash
+set -e
+tool=tools/arm64-experiments/parallel
+out=$(mktemp -d)
+aarch64-linux-gnu-gcc -std=c11 -O3 -Wall -Wextra -Werror -static -no-pie -pthread \
+  -march=armv8-a -DCHAMPSIM_PMU_LL "$tool/parallel.c" -o "$out/parallel-ll"
+python3 "$tool/guest.py" --kernel "$IMAGE" --binary "$out/parallel-ll" \
+  --cores 1 --workload chase --kib 65536 --steps 65536 -o "$out/trace"
+nice -n 15 python3 "$tool/native.py" "$out/trace" --binary "$out/parallel-ll" \
+  --observe-llc --cpus 44 --memory-cpu 146 --samples 9 -o "$out/native"
+for model in pressure adaptive; do
+  python3 "$tool/evaluate.py" "$out/trace" "$out/native" --binary bin/champsim \
+    --memory-model "$model" --livelock-period 100000000 --timeout 1750 -o "$out/$model"
+done
+```
+
+已有普通版 trace 时，`native.py --binary` 仍要传采集时的原始 ELF。另传 `--llc-probe "$out/parallel-ll"` 可在主测量前后各运行一次相同负载，逐轮核对工作量、绑核、页放置和校验和。只将两次探针的末级读未命中次数带入估计。两次计数差距越大，权重越小。若原 ELF 已含末级计数，直接使用 `--observe-llc`。
+
+注意三个指标的含义不同。
+
+- `llc.json` 记录 Linux 已开放的 resctrl 监测组和 sysfs 共享域信息。程序不挂载文件系统、不创建监测组、不移动任务。可读时每 20 ms 尝试采样一次，计时期间最多 64 个样本。短负载可能只有前后读数。组计数可能包含其他任务，`partial` 仅反映可见子集，`unavailable` 表示无法测量。读取失败不会当成零占用。
+- `batch.json` 记录估计来源、先验比例、每步未命中次数、权重和实际采用的比例。`same_run` 使用同一次执行的 PMU，`paired` 用前后两次独立探针，`consensus` 在缺测时组合两种已有估计。这里的比例描述预热数据行的保留状态。不能把它换算成其他作业占用的字节数。
+- `stats.toml` 的 `phase.simulation.roi.cache.llc.occupancy` 和 JSON 的 `roi.LLC.occupancy` 记录模拟缓存的槽位总数、阶段开始和结束的有效行、脏行和页表行。脏行和页表行可能重叠。起点在预热筛选后，终点为最后一个核结束时。`summary.csv` 中的 `llc_start_pct`、`llc_end_pct` 为有效行占模拟容量的百分比。
+
+详见[批次校准和独立复测](../../../docs/kunpeng-adaptive/README.md)。批次估计需要真机观测，适合复现已经测过的状态。只用 trace 预测未知运行时，请同时保留静态对照。
+
 ## 区分首次与重复访问
 
 `evaluate.py` 默认用 `--memory-state auto`。这只影响本工具的并行微基准。使用仓库鲲鹏配置时，脚本按访问类型、线程所在节点、内存节点、工作集和步数匹配[独立探针](kunpeng-memory.csv)。匹配的 `chase` 和 `lookup` 预热一整轮再计时一轮。其他负载、探针未覆盖的输入和没有自备探针的自定义配置直接计时。原始 trace 保持不变。
@@ -83,7 +113,10 @@ cat "$out/comparison/summary.csv"
 |---|---|
 | `--memory-state first` | 只计首轮，和真机首轮比较。匹配的标准 `lookup` 仍启用校准过的寄存器容量 |
 | `--memory-state repeated` | 只跑有匹配探针的重复访问，找不到匹配时报告错误 |
-| `--memory-model baseline` | 用同一份探针重现上一版的中位数估计、按块采样及固定时延。默认 `pressure` 启用新版估计。两者都不自动开启持续驱逐 |
+| `--memory-model auto` | 默认。内置标准 64 MiB 重复读有配套末级计数时使用本批信号，旧输入保持原有行为 |
+| `--memory-model adaptive` | 强制使用批次估计。仅支持已匹配的标准 64 MiB 重复读。缺少计数时以两种静态估计的均值做对照，按块筛选缓存行 |
+| `--memory-model pressure` | 复现组内筛选和跨节点时延波动的静态估计，忽略本批计数 |
+| `--memory-model baseline` | 复现更早的中位数估计、按块采样及固定时延 |
 | `--memory-round N` | 选择探针的第 N 轮状态，N 从 2 开始，首轮用 `--memory-state first`。需要对应的探针记录 |
 | `--warmup-passes N` | 手动指定预热轮数，跳过探针估计和寄存器调整。不要与 `first` 或 `repeated` 合用 |
 | `--memory-probes FILE` | 换用自己的测量摘要。换机器时请重测，并核对 CPU、缓存和控制器配置 |
@@ -96,7 +129,7 @@ cat "$out/comparison/summary.csv"
 
 - `sim.warmup_retention_pct` 控制干净缓存行的保留比例。`sim.warmup_pte_retention_pct` 单独控制页表行，默认为全局比例。自动重复模式保留预热结束时仍在缓存中的页表行。
 - `sim.cpu0.warmup_retention_pct`、`sim.cpu1.warmup_retention_pct` 可按填入缓存行的请求核单独设置非页表行的保留率。双核查询从同一批次的两线程计数推算。显式传入 `--set sim.warmup_retention_pct=80` 会清除脚本估计的逐核值。显式指定的逐核值仍优先。
-- 匹配内置 64 MiB 重复读探针和标准配置时，脚本采用 `sim.warmup_policy=set_lru` 和[鲲鹏时延波动矩阵](../../../configs/kunpeng-jitter.toml)。`--set sim.warmup_policy=hash` 恢复按物理块号采样。`--set sim.warmup_keep_recent=true` 在每级缓存中按核保留最近访问的干净行。可用 `--set 'numa.latency_jitter_ns=0,0,0,0;0,0,0,0;0,0,0,0;0,0,0,0'` 单独关闭波动。
+- 默认模式匹配内置 64 MiB 重复读探针和标准配置时，脚本采用 `sim.warmup_policy=set_lru` 和[鲲鹏时延波动矩阵](../../../configs/kunpeng-jitter.toml)。`--set sim.warmup_policy=hash` 恢复按物理块号采样。`--set sim.warmup_keep_recent=true` 在每级缓存中按核保留最近访问的干净行。可用 `--set 'numa.latency_jitter_ns=0,0,0,0;0,0,0,0;0,0,0,0;0,0,0,0'` 单独关闭波动。
 - 估算的驻留率已经包含真机运行时的竞争。需要研究计时阶段额外驱逐的影响时，用 `--set cache.llc.background_interval_cycles=16` 等显式设置，与默认值 0 对照。查看 `background_attempts` 和 `background_evictions` 区分采样次数与实际驱逐数。详见[缓存竞争示例](../../../docs/cache-residency.md)。
 - `--memory-round` 以对应轮次的独立探针估计驻留率，仍只预热一遍。若真机样本也包含该轮，`summary.csv` 的 `native_round_cycles` 与 `round_cycle_error_pct` 给出对应轮次的对照。原有 `cycle_error_pct` 始终对比所有轮次的中位数。选择第 N 轮不会用真机第 N 轮周期校准参数。
 - `summary.csv` 的 `core_retention_pct` 按 vCPU 顺序记录实际参数。`retention_pct` 为全局值。`read_mlp` 是所有路径的在途读周期总和除以内存时钟周期数。各路径的峰值、活跃时间和平均并行度在 `stats.toml` 的 `phase.simulation.roi.numa` 下。详见[统计口径](../../../docs/numa.md)与[校准验证](../../../docs/kunpeng-residency/README.md)。

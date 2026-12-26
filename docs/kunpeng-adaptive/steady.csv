@@ -1,0 +1,3 @@
+case,cycles,quota,requests
+numa-112,16987107,43,37401
+smalllookup1-112,214304,93,592
