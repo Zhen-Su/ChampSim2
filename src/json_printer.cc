@@ -54,6 +54,13 @@ void to_json(nlohmann::json& j, const CACHE::stats_type& stats)
   statsmap.emplace("useless prefetch", stats.pf_useless);
   statsmap.emplace("background_attempts", stats.background_attempts);
   statsmap.emplace("background_evictions", stats.background_evictions);
+  statsmap.emplace("occupancy", nlohmann::json{{"capacity_lines", stats.capacity_lines},
+                                               {"start_valid_lines", stats.start_occupancy.valid_lines},
+                                               {"start_dirty_lines", stats.start_occupancy.dirty_lines},
+                                               {"start_pte_lines", stats.start_occupancy.pte_lines},
+                                               {"end_valid_lines", stats.end_occupancy.valid_lines},
+                                               {"end_dirty_lines", stats.end_occupancy.dirty_lines},
+                                               {"end_pte_lines", stats.end_occupancy.pte_lines}});
 
   uint64_t total_downstream_demands = stats.fill.total();
   for (std::size_t cpu = 0; cpu < NUM_CPUS; ++cpu)

@@ -266,6 +266,15 @@ std::vector<std::string> champsim::toml_printer::format(CACHE::stats_type stats,
               {"background_evictions", fmt::format("{}", stats.background_evictions)},
               {"miss_latency", toml_ratio(stats.total_miss_latency_cycles, demand_fills)}});
 
+  emit_table(lines, fmt::format("{}.occupancy", path),
+             {{"capacity_lines", fmt::format("{}", stats.capacity_lines)},
+              {"start_valid_lines", fmt::format("{}", stats.start_occupancy.valid_lines)},
+              {"start_dirty_lines", fmt::format("{}", stats.start_occupancy.dirty_lines)},
+              {"start_pte_lines", fmt::format("{}", stats.start_occupancy.pte_lines)},
+              {"end_valid_lines", fmt::format("{}", stats.end_occupancy.valid_lines)},
+              {"end_dirty_lines", fmt::format("{}", stats.end_occupancy.dirty_lines)},
+              {"end_pte_lines", fmt::format("{}", stats.end_occupancy.pte_lines)}});
+
   // What the prefetcher did, kept apart from accesses whose type is PREFETCH:
   // both are called "prefetch" and conflating them double-reports.
   emit_table(lines, fmt::format("{}.prefetch", path),

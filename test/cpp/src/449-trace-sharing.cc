@@ -199,6 +199,49 @@ TEST_CASE_METHOD(coherent_pair, "Warmup residency can retain a recent working se
   }
 }
 
+TEST_CASE("LLC occupancy starts after warmup filtering and tracks the final core completion", "[cache][warmup]")
+{
+  channel upper, lower;
+  CACHE llc{champsim::cache_builder{champsim::defaults::default_llc}.sets(2).ways(2).upper_levels({&upper}).lower_level(&lower)};
+  llc.initialize();
+  REQUIRE(llc.block.size() == 4);
+  llc.begin_phase();
+  CHECK(llc.sim_stats.capacity_lines == 4);
+  CHECK(llc.sim_stats.start_occupancy.valid_lines == 0);
+  for (std::size_t i = 0; i < 4; ++i) {
+    llc.block[i].valid = true;
+    llc.block[i].address = champsim::address{(i + 1) * 128};
+  }
+  llc.block[0].dirty = llc.block[0].page_table = true;
+  llc.block[1].page_table = true;
+  llc.end_phase(0);
+  CHECK(llc.roi_stats.end_occupancy.valid_lines == 4);
+
+  llc.retain_warmup_lines(0, 100);
+  llc.warmup = false;
+  llc.begin_phase();
+  CHECK(llc.roi_stats.capacity_lines == 4);
+  CHECK(llc.sim_stats.start_occupancy.valid_lines == 2);
+  CHECK(llc.sim_stats.start_occupancy.dirty_lines == 1);
+  CHECK(llc.sim_stats.start_occupancy.pte_lines == 2);
+  llc.block[2].valid = true;
+  llc.end_phase(0);
+  const auto earlier = llc.roi_stats;
+  CHECK(earlier.end_occupancy.valid_lines == 3);
+
+  // An invalidated slot may still have dirty and page-table metadata.
+  llc.block[0].valid = false;
+  llc.end_phase(1);
+  CHECK(llc.roi_stats.start_occupancy.valid_lines == 2);
+  CHECK(llc.roi_stats.end_occupancy.valid_lines == 2);
+  CHECK(llc.roi_stats.end_occupancy.dirty_lines == 0);
+  CHECK(llc.roi_stats.end_occupancy.pte_lines == 1);
+  const auto interval = llc.sim_stats - earlier;
+  CHECK(interval.capacity_lines == 4);
+  CHECK(interval.start_occupancy.valid_lines == 3);
+  CHECK(interval.end_occupancy.valid_lines == 2);
+}
+
 TEST_CASE("Timed LLC pressure only evicts clean resident lines and creates no traffic", "[cache][background]")
 {
   two_cores env;
@@ -229,6 +272,8 @@ TEST_CASE("Timed LLC pressure only evicts clean resident lines and creates no tr
   llc.end_phase(0);
   CHECK(llc.roi_stats.background_attempts == 1);
   CHECK(llc.roi_stats.background_evictions == 1);
+  CHECK(llc.roi_stats.start_occupancy.valid_lines == 1);
+  CHECK(llc.roi_stats.end_occupancy.valid_lines == 0);
 
   llc._operate();
   llc._operate();
@@ -248,6 +293,8 @@ TEST_CASE("Timed LLC pressure only evicts clean resident lines and creates no tr
   llc.begin_phase();
   llc._operate();
   CHECK(llc.sim_stats.background_attempts == 0);
+  CHECK(llc.sim_stats.start_occupancy.valid_lines == 1);
+  CHECK(llc.sim_stats.start_occupancy.dirty_lines == 1);
 }
 
 TEST_CASE("LLC pressure is reproducible and keeps its interval across cache moves", "[cache][background]")

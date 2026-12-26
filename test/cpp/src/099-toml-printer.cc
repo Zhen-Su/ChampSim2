@@ -4,6 +4,7 @@
 #include <sstream>
 #include <fmt/core.h>
 #include <fmt/ranges.h>
+#include <nlohmann/json.hpp>
 
 #include "cache_stats.h"
 #include "core_stats.h"
@@ -180,6 +181,15 @@ TEST_CASE("An empty cache emits the full per-CPU access matrix")
                                     "background_evictions = 0",
                                     "miss_latency = nan",
                                     "",
+                                    "[cache.test_cache.occupancy]",
+                                    "capacity_lines = 0",
+                                    "start_valid_lines = 0",
+                                    "start_dirty_lines = 0",
+                                    "start_pte_lines = 0",
+                                    "end_valid_lines = 0",
+                                    "end_dirty_lines = 0",
+                                    "end_pte_lines = 0",
+                                    "",
                                     "[cache.test_cache.prefetch]",
                                     "requested = 0",
                                     "issued = 0",
@@ -201,6 +211,39 @@ TEST_CASE("An empty cache emits the full per-CPU access matrix")
   }
 
   REQUIRE_THAT(champsim::toml_printer::format(given, "cache.test_cache"), Catch::Matchers::RangeEquals(expected));
+}
+
+TEST_CASE("Cache occupancy snapshots agree in TOML and JSON", "[cache][warmup]")
+{
+  cache_stats cache;
+  cache.name = "LLC";
+  cache.capacity_lines = 256;
+  cache.start_occupancy = {100, 13, 23};
+  cache.end_occupancy = {75, 9, 12};
+  std::vector<champsim::phase_stats> phases(1);
+  phases.front().name = "Simulation";
+  phases.front().roi_cache_stats = {cache};
+  phases.front().sim_cache_stats = {cache};
+
+  std::ostringstream toml_report, json_report;
+  champsim::toml_printer{toml_report, true}.print(phases);
+  champsim::json_printer{json_report}.print(phases);
+  const auto doc = toml::parse(toml_report.str());
+  const auto parsed = nlohmann::json::parse(json_report.str());
+  for (const auto* region : {"roi", "sim"}) {
+    const auto occupancy = doc["phase"]["simulation"][region]["cache"]["llc"]["occupancy"];
+    const auto& json = parsed.at(0).at(region).at("LLC").at("occupancy");
+    CHECK(occupancy["capacity_lines"].value_or(-1) == 256);
+    CHECK(occupancy["start_valid_lines"].value_or(-1) == 100);
+    CHECK(occupancy["start_dirty_lines"].value_or(-1) == 13);
+    CHECK(occupancy["start_pte_lines"].value_or(-1) == 23);
+    CHECK(occupancy["end_valid_lines"].value_or(-1) == 75);
+    CHECK(occupancy["end_dirty_lines"].value_or(-1) == 9);
+    CHECK(occupancy["end_pte_lines"].value_or(-1) == 12);
+    for (const auto* key :
+         {"capacity_lines", "start_valid_lines", "start_dirty_lines", "start_pte_lines", "end_valid_lines", "end_dirty_lines", "end_pte_lines"})
+      CHECK(json.at(key) == occupancy[key].value_or(-1));
+  }
 }
 
 TEST_CASE("Average miss latency excludes prefetch fills from its denominator")

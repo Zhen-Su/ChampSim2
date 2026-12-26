@@ -1371,17 +1371,32 @@ void CACHE::initialize()
   initial_lines.clear();
 }
 
+namespace
+{
+cache_stats::occupancy_sample sample_occupancy(const CACHE& cache)
+{
+  cache_stats::occupancy_sample sample;
+  for (const auto& line : cache.block) {
+    if (line.valid) {
+      ++sample.valid_lines;
+      sample.dirty_lines += line.dirty;
+      sample.pte_lines += line.page_table;
+    }
+  }
+  return sample;
+}
+} // namespace
+
 void CACHE::begin_phase()
 {
   background_elapsed = 0;
-  stats_type new_roi_stats;
-  stats_type new_sim_stats;
-
-  new_roi_stats.name = NAME;
-  new_sim_stats.name = NAME;
-
-  roi_stats = new_roi_stats;
-  sim_stats = new_sim_stats;
+  // The warmup filter has already run. Scan once at the phase boundary,
+  // including primed lines and excluding invalid slots with stale flags.
+  sim_stats = stats_type{};
+  sim_stats.name = NAME;
+  sim_stats.capacity_lines = block.size();
+  sim_stats.start_occupancy = sim_stats.end_occupancy = sample_occupancy(*this);
+  roi_stats = sim_stats;
 
   for (auto* ul : upper_levels) {
     channel_type::stats_type ul_new_roi_stats;
@@ -1394,6 +1409,10 @@ void CACHE::begin_phase()
 void CACHE::end_phase(unsigned finished_cpu)
 {
   finished_cpu = finished_cpu;
+  // Each core completion refreshes the endpoint. The last one determines
+  // the reported contents of the shared LLC.
+  sim_stats.end_occupancy = sample_occupancy(*this);
+  roi_stats.end_occupancy = sim_stats.end_occupancy;
   roi_stats.total_miss_latency_cycles = sim_stats.total_miss_latency_cycles;
   roi_stats.background_attempts = sim_stats.background_attempts;
   roi_stats.background_evictions = sim_stats.background_evictions;

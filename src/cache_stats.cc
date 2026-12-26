@@ -15,5 +15,10 @@ cache_stats operator-(cache_stats lhs, cache_stats rhs)
   result.total_miss_latency_cycles = lhs.total_miss_latency_cycles - rhs.total_miss_latency_cycles;
   result.background_attempts = lhs.background_attempts - rhs.background_attempts;
   result.background_evictions = lhs.background_evictions - rhs.background_evictions;
+  // Snapshot differences describe a new interval. Subtracting the gauges
+  // would underflow when occupancy drops due to evictions.
+  result.capacity_lines = lhs.capacity_lines;
+  result.start_occupancy = rhs.capacity_lines == 0 ? lhs.start_occupancy : rhs.end_occupancy;
+  result.end_occupancy = lhs.end_occupancy;
   return result;
 }
